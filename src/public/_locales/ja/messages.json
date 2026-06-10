@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Capyture"
+  },
+  "extDesc": {
+    "message": "カピバラのように落ち着いたタブ録画ツール：MP4出力・会議アーカイブ・Driveアップロード・省メモリ"
+  },
+  "cmdStop": {
+    "message": "録画を停止して保存"
+  },
+  "cmdPause": {
+    "message": "録画の一時停止/再開"
+  }
+}

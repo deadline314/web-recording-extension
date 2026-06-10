@@ -1,0 +1,305 @@
+/**
+ * Offscreen 端錄製會話編排器：capture → audio → engine → sink 的組裝與生命週期。
+ *
+ * 容錯重點：
+ * - 啟動失敗：已建立的資源全部回收（不留半開狀態）
+ * - 分頁關閉 / 擷取終止（track onended）→ 自動 finalize 存檔
+ * - 麥克風中途拔除 → 移除混音、繼續錄、回報降級
+ * - sink fatal（寫入失敗/背壓/配額）→ salvage：先保資料再報錯
+ * - 配額巡檢：錄製中每 30s 檢查，逼近上限自動停止
+ * - dispose 冪等、每步獨立 try/catch
+ */
+import { AppError, serializeError, type SerializedError } from '@/shared/errors';
+import { createLogger } from '@/shared/logger';
+import { AudioPipeline } from '@/core/audio/AudioPipeline';
+import type { CaptureAdapter } from '@/core/capture/CaptureAdapter';
+import { pickMimeType } from '@/core/recording/codec';
+import { RecordingEngine } from '@/core/recording/RecordingEngine';
+import { OpfsSink } from '@/core/storage/OpfsSink';
+import { assertEnoughQuota, deleteRecordingFile, getRecordingFile, isQuotaHealthy } from '@/core/storage/opfsUtil';
+import type { RecordingConfig, RecordingResult, RecordingStats } from './types';
+
+const log = createLogger('session');
+
+const QUOTA_CHECK_INTERVAL_MS = 30_000;
+const STATS_INTERVAL_MS = 1_000;
+
+export interface SessionEvents {
+  /** 每秒回報統計 */
+  onStats: (stats: RecordingStats) => void;
+  /** 完成（含自動停止）：blobUrl 供 background 下載 */
+  onFinalized: (blobUrl: string, result: RecordingResult) => void;
+  /** fatal：已盡力救援（salvaged = 是否有救回資料成為孤兒檔） */
+  onFatal: (error: SerializedError, salvaged: boolean) => void;
+}
+
+type Phase = 'idle' | 'starting' | 'active' | 'finalizing' | 'done';
+
+export class RecordingSession {
+  #phase: Phase = 'idle';
+  #capture: CaptureAdapter;
+  #pipeline: AudioPipeline | null = null;
+  #engine: RecordingEngine | null = null;
+  #sink: OpfsSink | null = null;
+  #events: SessionEvents;
+  #degraded: string[] = [];
+  #fileName = '';
+  #startedAt = 0;
+  #pausedAccum = 0;
+  #pausedAt = 0;
+  #statsTimer: ReturnType<typeof setInterval> | null = null;
+  #quotaTimer: ReturnType<typeof setInterval> | null = null;
+  #blobUrl: string | null = null;
+  #micStream: MediaStream | null = null;
+  #onDeviceChange: (() => void) | null = null;
+
+  constructor(capture: CaptureAdapter, events: SessionEvents) {
+    this.#capture = capture;
+    this.#events = events;
+  }
+
+  get active(): boolean {
+    return this.#phase === 'starting' || this.#phase === 'active' || this.#phase === 'finalizing';
+  }
+
+  get activeFileName(): string | null {
+    return this.active ? this.#fileName : null;
+  }
+
+  setGain(source: 'tab' | 'mic', value: number): void {
+    this.#pipeline?.setGain(source, value);
+  }
+
+  getLevels(): { tab: number; mic: number } {
+    return this.#pipeline?.getLevels() ?? { tab: 0, mic: 0 };
+  }
+
+  async start(streamId: string, config: RecordingConfig, fileName: string): Promise<{ degraded: string[] }> {
+    if (this.#phase !== 'idle') throw new AppError('INVALID_STATE', `session phase=${this.#phase}`);
+    this.#phase = 'starting';
+    this.#fileName = fileName;
+    this.#degraded = [];
+
+    try {
+      await assertEnoughQuota();
+      // 開始前就確定 codec，不會錄到一半才失敗；偏好不支援時 fallback 並回報 degraded
+      let mimeType: string;
+      if (config.mimeType && MediaRecorder.isTypeSupported(config.mimeType)) {
+        mimeType = config.mimeType;
+      } else {
+        const picked = pickMimeType(config.format);
+        mimeType = picked.mimeType;
+        if (config.mimeType !== '' || picked.fellBack) this.#degraded.push('FORMAT_FALLBACK');
+      }
+
+      // 1) 分頁串流
+      const tabStream = await this.#capture.acquireTabStream(streamId, config);
+      const videoTrack = tabStream.getVideoTracks()[0];
+      if (!videoTrack) throw new AppError('CAPTURE_FAILED', 'no video track');
+
+      // 2) 音訊管線
+      this.#pipeline = new AudioPipeline();
+      const tabHasAudio = this.#pipeline.attachTab(tabStream, config.tabAudio.enabled, config.tabAudio.gain);
+      if (config.tabAudio.enabled && !tabHasAudio) {
+        // 分頁本身沒有聲音來源（對應常見差評「錄不到系統聲音」）→ 即時告知使用者
+        this.#degraded.push('TAB_AUDIO_MISSING');
+      }
+
+      if (config.mic.enabled) {
+        try {
+          this.#micStream = await this.#capture.acquireMicStream(config.mic);
+          this.#pipeline.attachMic(this.#micStream, config.mic.gain);
+          this.#watchMic(this.#micStream);
+        } catch (e) {
+          // 降級：麥克風失敗不中斷錄影
+          log.warn('mic acquisition failed — degrading to tab audio only', e);
+          this.#degraded.push('MIC_FAILED');
+        }
+      }
+
+      // 3) sink（fatal 走 salvage）
+      this.#sink = new OpfsSink((err) => void this.#salvage(err));
+      await this.#sink.open(fileName);
+
+      // 4) 錄製串流 = 影像 + 混音
+      const recStream = new MediaStream([videoTrack, ...this.#pipeline.mixedAudioTracks]);
+      this.#engine = new RecordingEngine(
+        recStream,
+        {
+          mimeType,
+          videoBitsPerSecond: config.videoBitsPerSecond,
+          audioBitsPerSecond: config.audioBitsPerSecond,
+          timesliceMs: config.timesliceMs,
+        },
+        {
+          onChunk: (blob) => this.#sink?.write(blob),
+          onFatal: (err) => void this.#salvage(err),
+        },
+      );
+
+      // 5) 分頁被關 / 擷取被終止 → 自動存檔
+      videoTrack.addEventListener('ended', () => {
+        log.info('video track ended — auto stop');
+        void this.stop('TAB_CLOSED');
+      });
+
+      this.#engine.start();
+      this.#startedAt = Date.now();
+      this.#startTimers();
+      this.#phase = 'active';
+      log.info('session active:', fileName);
+      return { degraded: this.#degraded };
+    } catch (e) {
+      await this.#disposeResources(); // 啟動失敗：不留半開狀態
+      this.#phase = 'idle';
+      throw e;
+    }
+  }
+
+  pause(): void {
+    if (this.#phase !== 'active') return;
+    this.#engine?.pause();
+    this.#pausedAt = Date.now();
+  }
+
+  resume(): void {
+    if (this.#phase !== 'active') return;
+    this.#engine?.resume();
+    if (this.#pausedAt > 0) {
+      this.#pausedAccum += Date.now() - this.#pausedAt;
+      this.#pausedAt = 0;
+    }
+  }
+
+  /** 正常停止（或自動停止）：finalize → blob URL → onFinalized */
+  async stop(autoStopReason: string | null): Promise<void> {
+    if (this.#phase !== 'active') return; // 冪等：重複 stop 直接忽略
+    this.#phase = 'finalizing';
+    this.#stopTimers();
+
+    const durationMs = this.#elapsedMs();
+    try {
+      await this.#engine?.stop(); // 含 watchdog
+      const artifact = await this.#sink!.finalize();
+      const file = await getRecordingFile(artifact.fileName);
+      this.#blobUrl = URL.createObjectURL(file);
+      await this.#disposeResources();
+      this.#phase = 'done';
+      this.#events.onFinalized(this.#blobUrl, {
+        fileName: artifact.fileName,
+        sizeBytes: artifact.sizeBytes,
+        durationMs,
+        autoStopReason,
+      });
+    } catch (e) {
+      log.error('stop failed', e);
+      await this.#disposeResources();
+      this.#phase = 'done';
+      // 資料已在 OPFS（sink finalize 盡力 close），標記為可救援
+      this.#events.onFatal(serializeError(e), true);
+    }
+  }
+
+  /** fatal 救援路徑：先保資料，再報錯 */
+  async #salvage(error: AppError): Promise<void> {
+    if (this.#phase !== 'active') return;
+    this.#phase = 'finalizing';
+    this.#stopTimers();
+    log.error('salvaging after fatal:', error.code);
+    let salvaged = false;
+    try {
+      await this.#engine?.stop();
+    } catch {
+      /* 盡力而為 */
+    }
+    try {
+      const artifact = await this.#sink?.finalize();
+      salvaged = (artifact?.sizeBytes ?? 0) > 0;
+    } catch {
+      /* 盡力而為 */
+    }
+    await this.#disposeResources();
+    this.#phase = 'done';
+    this.#events.onFatal(serializeError(error), salvaged);
+  }
+
+  /** 匯出成功後的清理：revoke URL + 刪 OPFS 暫存 */
+  async cleanup(blobUrl: string, fileName: string): Promise<void> {
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      /* ignore */
+    }
+    await deleteRecordingFile(fileName);
+    this.#phase = 'idle';
+  }
+
+  /** 麥克風拔除監測 */
+  #watchMic(stream: MediaStream): void {
+    const track = stream.getAudioTracks()[0];
+    if (!track) return;
+    track.addEventListener('ended', () => {
+      log.warn('mic track ended — detaching from mix');
+      this.#pipeline?.detachMic();
+      this.#degraded.push('MIC_FAILED');
+    });
+  }
+
+  #elapsedMs(): number {
+    if (this.#startedAt === 0) return 0;
+    const pausedNow = this.#pausedAt > 0 ? Date.now() - this.#pausedAt : 0;
+    return Date.now() - this.#startedAt - this.#pausedAccum - pausedNow;
+  }
+
+  #startTimers(): void {
+    this.#statsTimer = setInterval(() => {
+      this.#events.onStats({
+        bytesWritten: this.#sink?.bytesWritten ?? 0,
+        durationMs: this.#elapsedMs(),
+        degraded: this.#degraded,
+      });
+    }, STATS_INTERVAL_MS);
+
+    this.#quotaTimer = setInterval(() => {
+      void isQuotaHealthy().then((ok) => {
+        if (!ok) {
+          log.warn('quota low — auto stopping to preserve recording');
+          void this.stop('OPFS_QUOTA');
+        }
+      });
+    }, QUOTA_CHECK_INTERVAL_MS);
+  }
+
+  #stopTimers(): void {
+    if (this.#statsTimer) clearInterval(this.#statsTimer);
+    if (this.#quotaTimer) clearInterval(this.#quotaTimer);
+    this.#statsTimer = null;
+    this.#quotaTimer = null;
+  }
+
+  /** 冪等資源釋放；每步獨立 try/catch */
+  async #disposeResources(): Promise<void> {
+    this.#stopTimers();
+    try {
+      this.#capture.releaseAll();
+    } catch {
+      /* ignore */
+    }
+    try {
+      await this.#pipeline?.dispose();
+    } catch {
+      /* ignore */
+    }
+    this.#pipeline = null;
+    this.#engine = null;
+    this.#micStream = null;
+    if (this.#onDeviceChange) {
+      try {
+        navigator.mediaDevices.removeEventListener('devicechange', this.#onDeviceChange);
+      } catch {
+        /* ignore */
+      }
+      this.#onDeviceChange = null;
+    }
+  }
+}

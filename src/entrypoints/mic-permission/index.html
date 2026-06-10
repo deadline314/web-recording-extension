@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-TW">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>麥克風授權 — Capyture</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: 'Segoe UI', system-ui, sans-serif;
+        background: #1b1b1f;
+        color: #e4e4e8;
+        display: grid;
+        place-items: center;
+        min-height: 100vh;
+      }
+      main {
+        max-width: 420px;
+        text-align: center;
+        padding: 24px;
+      }
+      h1 {
+        font-size: 18px;
+      }
+      p {
+        color: #b9b9c2;
+        font-size: 14px;
+        line-height: 1.7;
+      }
+      .ok {
+        color: #a5d6a7;
+      }
+      .err {
+        color: #ff8a80;
+      }
+      button {
+        border: none;
+        border-radius: 8px;
+        padding: 10px 18px;
+        font-size: 14px;
+        cursor: pointer;
+        background: #e53935;
+        color: #fff;
+        margin-top: 12px;
+      }
+      code {
+        background: #2a2a30;
+        padding: 1px 6px;
+        border-radius: 4px;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 id="heading"></h1>
+      <p id="status"></p>
+      <button id="retry" hidden></button>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

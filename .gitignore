@@ -1,0 +1,6 @@
+node_modules/
+.wxt/
+.output/
+*.log
+.DS_Store
+stats.html

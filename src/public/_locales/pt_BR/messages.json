@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Capyture"
+  },
+  "extDesc": {
+    "message": "Um gravador de guias calmo como uma capivara: MP4, arquivo de reuniões, upload ao Drive, pouca memória."
+  },
+  "cmdStop": {
+    "message": "Parar e salvar"
+  },
+  "cmdPause": {
+    "message": "Pausar/retomar"
+  }
+}

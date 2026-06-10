@@ -1,0 +1,14 @@
+=== Short description (107 chars, max 132) ===
+Un grabador de pestañas tranquilo como un capibara: MP4, medidores de volumen, archivo de reuniones, Drive.
+
+=== Detailed description ===
+Capyture graba cualquier pestaña del navegador con foco en estabilidad y archivos utilizables.
+
+- MP4 por defecto (H.264 + AAC): abre tus grabaciones directamente en cualquier editor. WebM, VP9, HEVC y AV1 opcionales.
+- Memoria plana: el video se escribe en disco mientras grabas; sesiones de horas sin problema.
+- A prueba de fallos: si la pestaña se cierra, se guarda automáticamente; si el navegador falla, podrás rescatar la grabación.
+- Medidores de volumen en vivo para pestaña y micrófono; aviso si ambos están apagados.
+- Tres modos de micrófono, pausa y reanudación, cuenta atrás, atajos de teclado, tiempo de grabación en la barra.
+- Opcional: recordatorio en páginas de reuniones, archivo por proyecto y subida a Google Drive con reanudación (Client ID propio, cifrado y solo local).
+
+Privacidad: todo queda en tu equipo. Sin servidores, sin rastreo. Seis temas, tres tamaños de letra y ocho idiomas.

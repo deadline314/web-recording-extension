@@ -1,0 +1,14 @@
+=== Short description (99 chars, max 132) ===
+Um gravador de guias calmo como uma capivara: MP4, medidores de volume, arquivo de reuniões, Drive.
+
+=== Detailed description ===
+O Capyture grava qualquer guia do navegador com foco em estabilidade e arquivos utilizáveis.
+
+- MP4 por padrão (H.264 + AAC): abra direto no editor ou compartilhe no WhatsApp. WebM, VP9, HEVC e AV1 opcionais.
+- Memória plana: o vídeo é gravado em disco durante a captura; horas de gravação sem problema.
+- À prova de falhas: guia fechada salva sozinha; após travamento do navegador dá para resgatar a gravação.
+- Medidores de volume ao vivo para guia e microfone; aviso quando ambos estão desligados.
+- Três modos de microfone, pausa, contagem regressiva, atalhos, tempo de gravação no ícone.
+- Opcional: lembrete em páginas de reunião, arquivamento por projeto e upload ao Google Drive com retomada (Client ID próprio, criptografado e somente local).
+
+Privacidade: tudo fica no seu computador. Sem servidores, sem rastreamento. Seis temas, três tamanhos de fonte, oito idiomas.

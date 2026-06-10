@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Capyture"
+  },
+  "extDesc": {
+    "message": "A calm capybara of a tab recorder: MP4 output, meeting archive, Drive upload, low memory."
+  },
+  "cmdStop": {
+    "message": "Stop recording and save"
+  },
+  "cmdPause": {
+    "message": "Pause/resume recording"
+  }
+}

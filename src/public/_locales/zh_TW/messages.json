@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Capyture"
+  },
+  "extDesc": {
+    "message": "像水豚一樣淡定的分頁錄影工具：MP4 輸出、會議歸檔、Drive 上傳、低記憶體佔用"
+  },
+  "cmdStop": {
+    "message": "停止錄影並存檔"
+  },
+  "cmdPause": {
+    "message": "暫停／繼續錄影"
+  }
+}

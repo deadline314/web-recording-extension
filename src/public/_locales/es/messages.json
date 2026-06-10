@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Capyture"
+  },
+  "extDesc": {
+    "message": "Un grabador de pestañas tranquilo como un capibara: MP4, archivo de reuniones, subida a Drive, poca memoria."
+  },
+  "cmdStop": {
+    "message": "Detener y guardar"
+  },
+  "cmdPause": {
+    "message": "Pausar/reanudar"
+  }
+}
