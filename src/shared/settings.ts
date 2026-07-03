@@ -26,6 +26,20 @@ export interface DriveLink {
 
 export const MAX_DRIVE_LINKS = 50;
 
+/** AI Desktop 串接（一次設定，之後全自動）：
+ *  填後端網址 → 後端回「已連動 KB 的 Drive 資料夾」清單 → 選一個。
+ *  之後每次錄影：直傳該資料夾 → 通知後端自動轉錄，全程不再需要任何輸入。 */
+export interface AiDesktopSettings {
+  /** 勾選才啟用（上傳目的地切換＋轉錄回呼） */
+  enabled: boolean;
+  /** AI Desktop 後端網址（如 https://xxx.a.run.app） */
+  baseUrl: string;
+  /** 選定的歸檔資料夾（來自後端 linked-folders；Drive folder id） */
+  folderId: string;
+  folderName: string;
+  kbName: string;
+}
+
 /** 會議歸檔設定（可選功能，預設關閉） */
 export interface ArchiveSettings {
   enabled: boolean;
@@ -42,6 +56,8 @@ export interface ArchiveSettings {
   driveLinks: DriveLink[];
   /** 目前選用的 Drive 連結（url） */
   activeDriveLink: string | null;
+  /** AI Desktop 串接（巢狀物件由 mergeWithDefaults 自動補齊；舊設定相容） */
+  aiDesktop: AiDesktopSettings;
 }
 
 /** 介面主題 */
@@ -58,15 +74,19 @@ export interface UiSettings {
 }
 
 export interface AppSettings {
-  schemaVersion: 1;
+  /** 設定 schema 版本（一次性遷移見 loadSettings/migrate） */
+  schemaVersion: number;
   recording: RecordingConfig;
   meetingPrompt: MeetingPromptSettings;
   archive: ArchiveSettings;
   ui: UiSettings;
 }
 
+/** 目前 schema 版本：2 = 錄影倒數預設改為關閉（v1→v2 遷移見 migrate） */
+export const SCHEMA_VERSION = 2;
+
 export const DEFAULT_SETTINGS: AppSettings = {
-  schemaVersion: 1,
+  schemaVersion: SCHEMA_VERSION,
   recording: {
     width: 1920,
     height: 1080,
@@ -85,7 +105,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     },
     destination: 'local',
     askWhereToSave: false,
-    countdownSec: 3,
+    countdownSec: 0, // 1.2.0 起預設關閉（使用者回饋：多數情境不需要倒數）
   },
   meetingPrompt: {
     enabled: true,
@@ -108,6 +128,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     uploadToDrive: false,
     driveLinks: [],
     activeDriveLink: null,
+    aiDesktop: {
+      enabled: false,
+      baseUrl: '',
+      folderId: '',
+      folderName: '',
+      kbName: '',
+    },
   },
   ui: {
     theme: 'dark',
@@ -138,6 +165,20 @@ function mergeWithDefaults(stored: unknown): AppSettings {
   return merge(structuredClone(DEFAULT_SETTINGS), stored as Partial<AppSettings>);
 }
 
+/** 一次性 schema 遷移（fail-soft：落盤失敗只代表下次重跑，結果相同）。
+ *  v1 → v2：錄影倒數預設改為關閉——僅遷移「仍等於舊預設 3 秒」的既有安裝，
+ *  使用者主動選過 0／5 秒的值不動；遷移後立即回寫 schemaVersion 當一次性旗標，
+ *  之後使用者再主動打開倒數（3 秒）不會被重複覆蓋。 */
+function migrate(s: AppSettings): AppSettings {
+  if (s.schemaVersion >= SCHEMA_VERSION) return s;
+  if (s.schemaVersion < 2 && s.recording.countdownSec === 3) {
+    s.recording.countdownSec = 0;
+  }
+  s.schemaVersion = SCHEMA_VERSION;
+  void chrome.storage.local.set({ [KEY]: s }).catch(() => {});
+  return s;
+}
+
 export async function loadSettings(): Promise<AppSettings> {
   try {
     let res = await chrome.storage.local.get(KEY);
@@ -153,7 +194,7 @@ export async function loadSettings(): Promise<AppSettings> {
         /* sync 不可用即略過 */
       }
     }
-    return mergeWithDefaults(res[KEY]);
+    return migrate(mergeWithDefaults(res[KEY]));
   } catch (e) {
     log.warn('loadSettings failed, using defaults', e);
     return structuredClone(DEFAULT_SETTINGS);

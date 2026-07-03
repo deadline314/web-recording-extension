@@ -18,7 +18,14 @@ export default defineConfig({
       'notifications',
       'identity',
       'identity.email',
+      // periodic background retry of failed AI Desktop ingest callbacks
+      'alarms',
     ],
+    // AI Desktop 串接：後端網址由使用者在設定頁填入，build 時無法得知，
+    // 因此用 optional host permission——按「連線」時才針對該網址請求授權（一次）。
+    // 這只是「允許請求」的範圍，安裝時不會授予任何網站權限；
+    // http 也放行以支援 localhost／區網 IP 的開發測試。
+    optional_host_permissions: ['https://*/*', 'http://*/*'],
     ...(DRIVE_CLIENT_ID.startsWith('REPLACE')
       ? {}
       : { oauth2: { client_id: DRIVE_CLIENT_ID, scopes: [...DRIVE_SCOPES] } }),

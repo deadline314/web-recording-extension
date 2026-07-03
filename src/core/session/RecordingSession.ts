@@ -14,9 +14,16 @@ import { createLogger } from '@/shared/logger';
 import { AudioPipeline } from '@/core/audio/AudioPipeline';
 import type { CaptureAdapter } from '@/core/capture/CaptureAdapter';
 import { pickMimeType } from '@/core/recording/codec';
+import { patchMp4Duration } from '@/core/recording/mp4DurationPatch';
 import { RecordingEngine } from '@/core/recording/RecordingEngine';
 import { OpfsSink } from '@/core/storage/OpfsSink';
-import { assertEnoughQuota, deleteRecordingFile, getRecordingFile, isQuotaHealthy } from '@/core/storage/opfsUtil';
+import {
+  assertEnoughQuota,
+  deleteRecordingFile,
+  getRecordingFile,
+  getRecordingFileHandle,
+  isQuotaHealthy,
+} from '@/core/storage/opfsUtil';
 import type { RecordingConfig, RecordingResult, RecordingStats } from './types';
 
 const log = createLogger('session');
@@ -178,9 +185,15 @@ export class RecordingSession {
     this.#stopTimers();
 
     const durationMs = this.#elapsedMs();
+    const mimeType = this.#engine?.mimeType ?? '';
     try {
       await this.#engine?.stop(); // 含 watchdog
       const artifact = await this.#sink!.finalize();
+      // fMP4 時長修補：讓 Windows 內建播放器等依賴 moov duration 的播放器能拖時間軸
+      //（就地位元組修補，失敗靜默略過、不影響存檔）
+      if (mimeType.startsWith('video/mp4')) {
+        await patchMp4Duration(await getRecordingFileHandle(artifact.fileName), durationMs);
+      }
       const file = await getRecordingFile(artifact.fileName);
       this.#blobUrl = URL.createObjectURL(file);
       await this.#disposeResources();

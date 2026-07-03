@@ -9,6 +9,10 @@ Drive 相關功能**預設關閉**，且程式碼中不內建任何 client ID。
 3. 「憑證」→ 建立 OAuth 用戶端 ID → 類型選「**網頁應用程式**」
    - 已授權的重新導向 URI 填：`https://<你的擴充功能ID>.chromiumapp.org/`
      （擴充功能 ID 在 chrome://extensions 可見）
+   - 同時使用「商店版＋本機開發版」時，把兩個 ID 的 URI 都加進去即可共用同一組
+     Client ID（網頁應用程式型別支援多個重新導向 URI），例如：
+     `https://<商店版ID>.chromiumapp.org/` 與 `https://<開發版ID>.chromiumapp.org/`。
+     設定變更生效可能需要 5 分鐘到數小時。
 4. 擴充功能 → ⚙ 設定 → 會議歸檔 → **Drive 連線（進階）** → 開啟總開關 → 貼上 Client ID → 儲存
    - ID 以 AES-GCM 加密後僅存本機，介面只顯示前 6 碼，不會外洩
 5. 勾「自動上傳 Google Drive」→ 連結 Google 帳號（走 launchWebAuthFlow）

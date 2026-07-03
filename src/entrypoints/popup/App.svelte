@@ -10,7 +10,12 @@
     SessionSnapshot,
   } from '@/core/session/types';
   import { handleMessages, send } from '@/messaging/bus';
-  import { LEVELS_PORT, type LevelsMessage } from '@/messaging/protocol';
+  import {
+    LEVELS_PORT,
+    type ConnectionStatus,
+    type LevelsMessage,
+    type QueueStatus,
+  } from '@/messaging/protocol';
   import type { ErrCode } from '@/shared/errors';
   import {
     LOCALE_OPTIONS,
@@ -20,6 +25,7 @@
     type DictKey,
   } from '@/shared/i18n';
   import { createLogger } from '@/shared/logger';
+  import { ensureHostPermission, normalizeBaseUrl, type LinkedFolder } from '@/core/storage/aiDesktop';
   import {
     DEFAULT_SETTINGS,
     MAX_DRIVE_LINKS,
@@ -76,6 +82,18 @@
   let noAudioConfirmed = $state(false);
   /** 主畫面 / 設定頁 */
   let view = $state<'main' | 'settings'>('main');
+  /** C-4 連線狀態快取（status/get 一次讀取＋status/update 訂閱；popup 不做實際檢查） */
+  let connStatus = $state<ConnectionStatus | null>(null);
+  /** C-3 補送佇列水位（「⏳ N 部錄影待補上傳」顯示用） */
+  let queueInfo = $state<QueueStatus | null>(null);
+  /** 設定頁「會議歸檔」區塊展開狀態（點目的地摘要時自動展開） */
+  let archiveOpen = $state(false);
+  // ---- C-2 首次設定精靈（輕量版）：只在未設定歸檔時出現，可整個跳過 ----
+  let wizardOpen = $state(false);
+  let wizardStep = $state<1 | 2 | 3>(1);
+  let wizardDest = $state<'drive' | 'ai' | null>(null);
+  /** 精靈內的原地錯誤訊息（沿用 aiError 模式；不佔頂部橫幅） */
+  let wizError = $state<string | null>(null);
 
   /** 主題色票（swatch 預覽用；實際樣式由 data-theme CSS 變數提供） */
   const THEMES = [
@@ -137,6 +155,11 @@
       'session/update': (snap) => {
         snapshot = snap;
       },
+      // C-4：background 推播的連線狀態／佇列變化——狀態燈與待補上傳即時更新
+      'status/update': ({ connection, queue }) => {
+        connStatus = connection;
+        queueInfo = queue;
+      },
     });
 
     const support: Record<string, boolean> = {};
@@ -170,6 +193,11 @@
         if (settings.archive.enabled) {
           driveStatus = await send('background', 'drive/status', undefined).catch(() => null);
         }
+        // C-4/C-3：讀取狀態快取與佇列水位（毫秒級、只讀不檢查），並觸發
+        // 一次補上傳——popup 開啟即使用者手勢，interactive 可跳授權
+        connStatus = await send('background', 'status/get', undefined).catch(() => null);
+        queueInfo = await send('background', 'queue/status', undefined).catch(() => null);
+        void send('background', 'queue/drain', { interactive: true }).catch(() => {});
       } catch (e) {
         log.warn('init failed', e);
         uiError = toMessage(e);
@@ -456,6 +484,106 @@
     driveStatus = await send('background', 'drive/status', undefined).catch(() => null);
   }
 
+  // ---- AI Desktop 串接（一次設定，之後全自動） ----
+  /** AI Desktop 錯誤顯示：UNKNOWN code 時保留原始訊息（toMessage 會把它
+   *  蓋成「發生未知錯誤」，診斷資訊全沒了——這裡的訊息本來就是給人看的）。 */
+  function aiErrMessage(e: unknown): string {
+    if (e && typeof e === 'object' && 'code' in e && (e as { code: string }).code !== 'UNKNOWN') {
+      return toMessage(e);
+    }
+    const raw = e instanceof Error ? e.message : String(e);
+    return raw.replace(/^Error:\s*/, '') || toMessage(e);
+  }
+
+  let aiUrlInput = $state('');
+  let aiBusy = $state(false);
+  let aiError = $state<string | null>(null);
+  let aiFolders = $state<LinkedFolder[] | null>(null);
+
+  function onAiDesktopToggle(): void {
+    aiError = null;
+    aiFolders = null;
+    if (settings.archive.aiDesktop.enabled && settings.archive.aiDesktop.baseUrl && !aiUrlInput) {
+      aiUrlInput = settings.archive.aiDesktop.baseUrl;
+    }
+    scheduleSave();
+  }
+
+  async function connectAiDesktop(): Promise<void> {
+    if (aiBusy) return;
+    aiError = null;
+    aiFolders = null;
+    const base = normalizeBaseUrl(aiUrlInput);
+    if (!base) {
+      aiError = t('aiDesktopBadUrl');
+      return;
+    }
+    aiBusy = true;
+    try {
+      // host permission 必須在使用者手勢（按「連線」）中請求，之後永久有效
+      const perm = await ensureHostPermission(base);
+      if (!perm.ok) {
+        aiError =
+          perm.reason === 'denied' ? t('aiDesktopPermDenied')
+          : perm.reason === 'gesture' ? t('aiDesktopPermGesture')
+          : perm.reason === 'manifest' ? t('aiDesktopPermManifest')
+          : `${t('aiDesktopNeedPermission')}（${perm.detail}）`;
+        return;
+      }
+      const res = await send('background', 'aidesktop/folders', { baseUrl: base }, 120_000);
+      settings.archive.aiDesktop.baseUrl = base;
+      aiFolders = res.folders; // 可為空：UI 會引導直接建立新資料夾
+      scheduleSave();
+    } catch (e) {
+      aiError = aiErrMessage(e);
+    } finally {
+      aiBusy = false;
+    }
+  }
+
+  let aiNewFolderName = $state('');
+  let aiCreating = $state(false);
+
+  async function createAiFolder(): Promise<void> {
+    const name = aiNewFolderName.trim();
+    if (!name || aiCreating) return;
+    aiError = null;
+    aiCreating = true;
+    try {
+      const folder = await send(
+        'background',
+        'aidesktop/createFolder',
+        { baseUrl: settings.archive.aiDesktop.baseUrl, name },
+        120_000,
+      );
+      aiNewFolderName = '';
+      selectAiFolder(folder); // 建立成功直接選用，零多餘步驟
+    } catch (e) {
+      aiError = aiErrMessage(e);
+    } finally {
+      aiCreating = false;
+    }
+  }
+
+  function selectAiFolder(f: LinkedFolder): void {
+    settings.archive.aiDesktop = {
+      enabled: true,
+      baseUrl: settings.archive.aiDesktop.baseUrl,
+      folderId: f.folder_id,
+      folderName: f.folder_name,
+      kbName: f.kb_name,
+    };
+    aiFolders = null;
+    scheduleSave();
+  }
+
+  function changeAiFolder(): void {
+    aiUrlInput = settings.archive.aiDesktop.baseUrl;
+    settings.archive.aiDesktop = { ...settings.archive.aiDesktop, folderId: '', folderName: '', kbName: '' };
+    aiFolders = null;
+    scheduleSave();
+  }
+
   async function connectDrive(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -466,6 +594,9 @@
       uiError = toMessage(e);
     } finally {
       await refreshDriveStatus();
+      // 重連後 background 會補上傳＋推播；這裡先拉一次快取讓狀態燈立即更新
+      connStatus = await send('background', 'status/get', undefined).catch(() => connStatus);
+      queueInfo = await send('background', 'queue/status', undefined).catch(() => queueInfo);
       busy = false;
     }
   }
@@ -567,11 +698,15 @@
 
   async function dismissError(): Promise<void> {
     uiError = null;
+    // Optimistically clear the backend error too so the banner closes instantly
+    // (backendError is derived from snapshot.lastError); then re-sync from the SW.
+    if (snapshot) snapshot = { ...snapshot, lastError: null };
     try {
       await send('background', 'session/ackError', undefined);
+      snapshot = await send('background', 'session/getState', undefined);
       orphans = await send('background', 'orphan/list', undefined);
     } catch {
-      /* ignore */
+      /* ignore — banner already cleared optimistically */
     }
   }
 
@@ -652,6 +787,133 @@
   const currentMicHint = $derived(
     MIC_PROCESSING_OPTIONS.find((o) => o.value === settings.recording.mic.processing)?.hintKey,
   );
+
+  // ---- C-1 目的地一行摘要＋狀態燈（資料來源＝status/get 快取＋queue/status，訂閱 status/update） ----
+  const driveUploadActive = $derived(
+    settings.archive.enabled && settings.archive.uploadToDrive && settings.archive.driveAuthEnabled,
+  );
+  const aiDesktopActive = $derived(
+    driveUploadActive && settings.archive.aiDesktop.enabled && !!settings.archive.aiDesktop.folderId,
+  );
+  const destLabel = $derived(
+    aiDesktopActive
+      ? t('destAiDesktop', settings.archive.aiDesktop.kbName || settings.archive.aiDesktop.folderName)
+      : driveUploadActive
+        ? t('destDrive', settings.archive.subfolder || 'Capyture')
+        : t('destLocal'),
+  );
+  /** 狀態燈：ok=綠、warn=黃（過期／後端 down／有待補上傳）、off=灰（純本機） */
+  const destLight = $derived.by(() => {
+    if ((queueInfo?.pendingUploads ?? 0) > 0) return 'warn';
+    if (!driveUploadActive) return 'off';
+    if (connStatus?.drive === 'expired') return 'warn';
+    if (aiDesktopActive && connStatus?.aiDesktop === 'down') return 'warn';
+    return connStatus?.drive === 'ok' ? 'ok' : 'off';
+  });
+  const destLightTitle = $derived(
+    destLight === 'ok' ? t('statusOk') : destLight === 'warn' ? t('statusWarn') : t('statusOff'),
+  );
+  /** 未設定任何歸檔目的地 → 摘要列變成 3 步驟精靈入口（C-2） */
+  const archiveUnconfigured = $derived(!settings.archive.enabled);
+
+  /** 目的地摘要點擊：未設定 → 開精靈；已設定 → 進設定頁並展開歸檔區塊 */
+  function onDestRowClick(): void {
+    if (archiveUnconfigured) {
+      wizardOpen = !wizardOpen;
+      if (wizardOpen) {
+        wizardStep = 1;
+        wizError = null;
+      }
+      return;
+    }
+    archiveOpen = true;
+    openSettings();
+  }
+
+  // ---- 目的地優先 façade：本機／Google Drive／AI Desktop ↔ 機制開關 ----
+  // 底層 settings schema 完全不動；精靈步驟①與設定區 segmented control 走同一條寫入路徑。
+
+  type ArchiveDest = 'local' | 'drive' | 'ai';
+
+  /** 目前目的地（selector 選中值）：由機制開關 derived——
+   *  aiDesktop.enabled 優先 → uploadToDrive → 本機；精靈完成後自動反映選擇 */
+  const archiveDest: ArchiveDest = $derived(
+    settings.archive.aiDesktop.enabled ? 'ai' : settings.archive.uploadToDrive ? 'drive' : 'local',
+  );
+
+  /** 目的地 → 機制開關：本機＝關上傳＋關 AI；Drive／AI＝開上傳＋開 Drive 連線（AI 再開 aiDesktop）。
+   *  本機不動 driveAuthEnabled——已連的 Google 帳號保留，改回 Drive 免重連。切換即落盤。 */
+  async function applyArchiveDest(dest: ArchiveDest): Promise<void> {
+    settings.archive.uploadToDrive = dest !== 'local';
+    settings.archive.aiDesktop.enabled = dest === 'ai';
+    if (dest !== 'local') settings.archive.driveAuthEnabled = true;
+    await saveSettings($state.snapshot(settings));
+    await refreshDriveStatus(); // 連線狀態行／精靈第 2 步的顯示依 driveStatus
+  }
+
+  /** 設定區 segmented control 點擊：persist＋復位 AI Desktop 連線卡（含網址預填） */
+  async function onDestSelect(dest: ArchiveDest): Promise<void> {
+    if (dest === archiveDest) return;
+    wizError = null;
+    await applyArchiveDest(dest);
+    onAiDesktopToggle(); // 清 aiError／aiFolders；選 AI Desktop 時預填既有網址
+  }
+
+  // ---- C-2 首次設定精靈：重用既有 connectDrive / connectAiDesktop / 資料夾函式 ----
+
+  /** 第 1 步：選目的地。選本機＝跳過（archive 維持關閉，零設定即可用） */
+  async function wizardPickDest(dest: ArchiveDest): Promise<void> {
+    if (dest === 'local') {
+      wizardOpen = false;
+      return;
+    }
+    wizardDest = dest;
+    settings.archive.enabled = true;
+    await applyArchiveDest(dest);
+    // Google 已連過（例如重跑精靈）→ 直接進第 3 步，省一次點擊
+    wizardStep = driveStatus?.connected ? 3 : 2;
+  }
+
+  /** 第 2 步：連 Google（重用既有 connectDrive；成功自動前進、失敗原地顯示） */
+  async function wizardConnectGoogle(): Promise<void> {
+    wizError = null;
+    await connectDrive();
+    if (driveStatus?.connected) {
+      wizardStep = 3;
+    } else if (uiError) {
+      // 錯誤改在精靈卡內原地顯示（人話），不佔頂部橫幅
+      wizError = uiError;
+      uiError = null;
+    }
+  }
+
+  /** 第 2 步（此組建無內建 Google client）：原地貼 Client ID → 走既有的
+   *  drive/setClientId（saveSecret 加密路徑，與設定頁同一條）→ 立刻互動授權。 */
+  async function wizardSaveClientIdAndConnect(): Promise<void> {
+    const value = clientIdInput.trim();
+    if (!value || busy) return;
+    wizError = null;
+    busy = true;
+    try {
+      await send('background', 'drive/setClientId', { clientId: value });
+      clientIdInput = ''; // 與設定頁相同：存檔即清空、不留明文
+      await refreshDriveStatus();
+    } catch (e) {
+      wizError = toMessage(e);
+      return;
+    } finally {
+      busy = false;
+    }
+    await wizardConnectGoogle();
+  }
+
+  function wizardFinish(): void {
+    wizardOpen = false;
+    // 完成後刷新狀態燈（background 已在 drive/connect 成功時刷新快取）
+    void send('background', 'status/get', undefined)
+      .then((st) => (connStatus = st))
+      .catch(() => {});
+  }
 </script>
 
 <main data-theme={settings.ui.theme} style="zoom: {FONT_ZOOM[settings.ui.fontScale] ?? 1}">
@@ -679,6 +941,14 @@
     </div>
   {/if}
 
+  {#if view === 'main' && driveUploadActive && connStatus?.drive === 'expired'}
+    <!-- C-6 pre-flight 提示：非阻斷、一鍵重連；錄影照常進行並自動補上傳 -->
+    <div class="banner warn">
+      <span>{t('driveExpiredHint')}</span>
+      <button class="link" disabled={busy} onclick={connectDrive}>{t('reconnectBtn')}</button>
+    </div>
+  {/if}
+
   {#if snapshot?.lastResult && sessionState === 'idle'}
     <div class="banner success">
       {t('savedBanner', snapshot.lastResult.fileName, formatSize(snapshot.lastResult.sizeBytes))}
@@ -686,6 +956,21 @@
         <a class="banner-link" href={snapshot.lastResult.driveLink} target="_blank" rel="noreferrer">
           {t('openInDrive')}
         </a>
+      {/if}
+      {#if snapshot.lastResult.uploadQueued}
+        <!-- C-3：上傳沒完成但錄影安全——已排入補上傳，連線恢復後自動重傳 -->
+        <div style="font-size: 11px; opacity: 0.9; margin-top: 2px;">{t('uploadQueuedLine')}</div>
+      {/if}
+      {#if snapshot.lastResult.aiDesktop?.queued}
+        <!-- AI Desktop 回流：轉錄已排入＋配對到的會議與 tags（自動同步，零操作） -->
+        <div style="font-size: 11px; opacity: 0.9; margin-top: 2px;">
+          {snapshot.lastResult.aiDesktop.matchedTitle
+            ? t('aiDesktopQueuedMatched', snapshot.lastResult.aiDesktop.matchedTitle)
+            : t('aiDesktopQueuedLine')}
+          {#if snapshot.lastResult.aiDesktop.tags.length > 0}
+            <span style="opacity: 0.8">（{snapshot.lastResult.aiDesktop.tags.join('、')}）</span>
+          {/if}
+        </div>
       {/if}
     </div>
   {/if}
@@ -729,11 +1014,11 @@
       {/if}
       <div class="controls">
         {#if sessionState === 'recording'}
-          <button class="secondary" disabled={busy} onclick={() => act('session/pause')}>{t('pause')}</button>
+          <button class="secondary" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/pause')}>{t('pause')}</button>
         {:else}
-          <button class="secondary" disabled={busy} onclick={() => act('session/resume')}>{t('resume')}</button>
+          <button class="secondary" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/resume')}>{t('resume')}</button>
         {/if}
-        <button class="stop" disabled={busy} onclick={() => act('session/stop')}>{t('stopSave')}</button>
+        <button class="stop" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/stop')}>{t('stopSave')}</button>
       </div>
     </section>
   {:else if sessionState === 'stopping' || sessionState === 'saving'}
@@ -768,6 +1053,23 @@
       >
         {noAudioSelected && noAudioConfirmed ? t('confirmNoAudioBtn') : t('startRecord')}
       </button>
+
+      <!-- C-1 目的地一行摘要＋狀態燈：打開就知道「按下去會存到哪、能不能用」。
+           資料全來自 background 快取（毫秒級，無 spinner）；點擊展開歸檔設定／精靈 -->
+      <button class="dest-row" title={archiveUnconfigured ? t('wizEntry') : t('destChangeHint')} onclick={onDestRowClick}>
+        {#if archiveUnconfigured}
+          <span class="dest-dot off">●</span>
+          <span class="dest-text">{t('wizEntry')}</span>
+        {:else}
+          <span class="dest-dot {destLight}" title={destLightTitle}>●</span>
+          <span class="dest-text">{t('destSaveTo')}{destLabel}</span>
+        {/if}
+        <span class="chev-sm">▾</span>
+      </button>
+      {#if (queueInfo?.pendingUploads ?? 0) > 0}
+        <div class="dest-pending">{t('pendingUploads', queueInfo?.pendingUploads ?? 0)}</div>
+      {/if}
+
       <details class="inline-collapse">
         <summary>{t('fileMetaSummary')}<span class="chev-sm">▾</span></summary>
         <div class="inline-body">
@@ -784,6 +1086,109 @@
         </div>
       </details>
     </section>
+
+    {#if wizardOpen}
+      <!-- C-2 首次設定精靈（輕量版）：3 步驟卡，全部重用既有連線／資料夾函式，
+           隨時可「跳過（先存本機）」——跳過＝零設定的本機 happy path -->
+      <section class="card wizard">
+        <h2>{t('wizTitle')}</h2>
+        {#if wizardStep === 1}
+          <div class="sub-title">{t('wizStep1')}</div>
+          <div class="wiz-dests">
+            <button class="secondary small" onclick={() => wizardPickDest('ai')}>{t('wizDestAi')}</button>
+            <button class="secondary small" onclick={() => wizardPickDest('drive')}>{t('wizDestDrive')}</button>
+            <button class="secondary small" onclick={() => wizardPickDest('local')}>{t('wizDestLocal')}</button>
+          </div>
+        {:else if wizardStep === 2}
+          <div class="sub-title">
+            {t('wizStep2')}
+            {#if driveStatus && !driveStatus.configured && !driveStatus.hasCustomId}
+              <span class="info" title={t('wizClientIdHelp')}>?</span>
+            {/if}
+          </div>
+          {#if driveStatus?.connected}
+            <div class="hint ok-text">{t('wizConnected')}</div>
+            <div class="btn-row">
+              <button class="small primary" onclick={() => (wizardStep = 3)}>{t('wizNext')}</button>
+            </div>
+          {:else if driveStatus && !driveStatus.configured && !driveStatus.hasCustomId}
+            <!-- 無內建 Google client：原地貼 Client ID（同設定頁的加密儲存路徑），存好立刻連結 -->
+            <input
+              class="text"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder={t('clientIdPh')}
+              bind:value={clientIdInput}
+              disabled={busy}
+              onkeydown={(e) => e.key === 'Enter' && wizardSaveClientIdAndConnect()}
+            />
+            <button
+              class="secondary small"
+              disabled={busy || !clientIdInput.trim()}
+              onclick={wizardSaveClientIdAndConnect}
+            >
+              {t('connectBtn')}
+            </button>
+          {:else}
+            <button class="secondary small" disabled={busy} onclick={wizardConnectGoogle}>{t('connectBtn')}</button>
+          {/if}
+          {#if wizError}
+            <div class="hint warn-text">{wizError}</div>
+          {/if}
+        {:else if wizardDest === 'ai'}
+          <div class="sub-title">{t('wizStep3Ai')}</div>
+          {#if settings.archive.aiDesktop.folderId}
+            <div class="hint ok-text">
+              {t('aiDesktopLinked', settings.archive.aiDesktop.folderName, settings.archive.aiDesktop.kbName)}
+            </div>
+            <div class="btn-row">
+              <button class="small primary" onclick={wizardFinish}>{t('wizDone')}</button>
+            </div>
+          {:else}
+            <!-- 重用既有 AI Desktop 連線流程：網址 → 選/建 KB 資料夾 -->
+            <input
+              type="text"
+              placeholder={t('aiDesktopUrlPh')}
+              bind:value={aiUrlInput}
+              disabled={aiBusy}
+              onkeydown={(e) => e.key === 'Enter' && connectAiDesktop()}
+            />
+            <button class="secondary small" disabled={aiBusy || !aiUrlInput.trim()} onclick={connectAiDesktop}>
+              {aiBusy ? t('aiDesktopConnecting') : t('aiDesktopConnect')}
+            </button>
+            {#if aiFolders}
+              <div class="hint">{aiFolders.length === 0 ? t('aiDesktopNoFolders') : t('aiDesktopPickFolder')}</div>
+              {#each aiFolders as f (f.folder_id)}
+                <button class="secondary small" onclick={() => selectAiFolder(f)}>
+                  {f.folder_name}（{f.kb_name}）
+                </button>
+              {/each}
+              <input
+                type="text"
+                placeholder={t('aiDesktopNewFolderPh')}
+                bind:value={aiNewFolderName}
+                disabled={aiCreating}
+                onkeydown={(e) => e.key === 'Enter' && createAiFolder()}
+              />
+              <button class="secondary small" disabled={aiCreating || !aiNewFolderName.trim()} onclick={createAiFolder}>
+                {aiCreating ? t('aiDesktopCreating') : t('aiDesktopCreate')}
+              </button>
+            {/if}
+            {#if aiError}
+              <div class="hint" style="color: var(--danger, #e5484d)">{aiError}</div>
+            {/if}
+          {/if}
+        {:else}
+          <div class="sub-title">{t('wizStep3Drive', settings.archive.subfolder || 'Capyture')}</div>
+          <div class="btn-row">
+            <button class="small primary" onclick={wizardFinish}>{t('wizDone')}</button>
+          </div>
+        {/if}
+        <div class="divider"></div>
+        <button class="link" onclick={() => (wizardOpen = false)}>{t('wizSkip')}</button>
+      </section>
+    {/if}
   {/if}
 
   <!-- 音訊 -->
@@ -954,8 +1359,8 @@
     </select>
   </section>
 
-  <!-- 會議歸檔（收合，可選功能） -->
-  <details class="card collapse">
+  <!-- 會議歸檔（收合，可選功能；點主畫面目的地摘要會自動展開） -->
+  <details class="card collapse" bind:open={archiveOpen}>
     <summary><span class="sum-title">{t('archiveTitle')}</span><span class="chev">▾</span></summary>
     <div class="collapse-body">
       <label class="toggle">
@@ -964,136 +1369,244 @@
       </label>
 
       {#if settings.archive.enabled}
-        <label class="field">
-          {t('subfolderLabel')}
-          <input class="text" bind:value={settings.archive.subfolder} onchange={scheduleSave} placeholder="Capyture" />
-        </label>
-
-        <label class="toggle sub no-margin">
-          <input type="checkbox" bind:checked={settings.archive.writeSidecar} onchange={scheduleSave} />
-          {t('sidecarShort')}
-          <span class="info" title={t('sidecarToggle')}>?</span>
-        </label>
-
-        <div class="divider"></div>
-
-        <div class="sub-title">
-          {t('driveLinksTitle', settings.archive.driveLinks.length, MAX_DRIVE_LINKS)}
-          <span class="info" title={t('driveDesktopHint', settings.archive.subfolder || 'Capyture')}>?</span>
+        <!-- 目的地優先（façade）：三選一 segmented control，與精靈步驟①同一語言。
+             機制開關（uploadToDrive × driveAuthEnabled × aiDesktop.enabled）不再直接暴露，
+             統一由 applyArchiveDest 寫入；沒選到的目的地欄位一律不渲染 -->
+        <div class="sub-title">{t('destWhereTitle')}</div>
+        <div class="seg-row" role="radiogroup" aria-label={t('destWhereTitle')}>
+          <button
+            class="seg-btn"
+            class:active={archiveDest === 'local'}
+            role="radio"
+            aria-checked={archiveDest === 'local'}
+            onclick={() => onDestSelect('local')}
+          >
+            {t('destSegLocal')}
+          </button>
+          <button
+            class="seg-btn"
+            class:active={archiveDest === 'drive'}
+            role="radio"
+            aria-checked={archiveDest === 'drive'}
+            onclick={() => onDestSelect('drive')}
+          >
+            {t('destSegDrive')}
+          </button>
+          <button
+            class="seg-btn"
+            class:active={archiveDest === 'ai'}
+            role="radio"
+            aria-checked={archiveDest === 'ai'}
+            onclick={() => onDestSelect('ai')}
+          >
+            {t('destSegAi')}
+          </button>
         </div>
 
-        {#if settings.archive.driveLinks.length > 0}
-          <div class="links">
-            {#each settings.archive.driveLinks as l (l.url)}
-              <div class="link-row">
-                <input
-                  type="radio"
-                  name="activeLink"
-                  value={l.url}
-                  bind:group={settings.archive.activeDriveLink}
-                  onchange={scheduleSave}
-                />
-                {#if classifyDriveUrl(l.url).level === 'ok'}
-                  <span class="ok-dot" title={t('linkOkFolder')}>✓</span>
-                {:else}
-                  <span class="warn-dot" title={t(classifyDriveUrl(l.url).msgKey)}>⚠</span>
-                {/if}
-                <a class="link-name" href={l.url} target="_blank" rel="noreferrer" title={l.url}>
-                  {l.name || l.url}
-                </a>
-                <button class="mini danger" title={t('removeTitle')} onclick={() => removeLink(l.url)}>✕</button>
-              </div>
-            {/each}
-          </div>
-        {/if}
-
-        {#if settings.archive.driveLinks.length < MAX_DRIVE_LINKS}
-          <div class="add-link">
-            <input class="text" placeholder={t('linkNamePh')} bind:value={newLinkName} />
-            <input class="text" placeholder={t('linkUrlPh')} bind:value={newLinkUrl} />
-            {#if newLinkStatus}
-              <div
-                class="hint"
-                class:warn-text={newLinkStatus.level !== 'ok'}
-                class:ok-text={newLinkStatus.level === 'ok'}
-              >
-                {t(newLinkStatus.msgKey)}
-              </div>
-            {/if}
+        {#if archiveDest !== 'local'}
+          <!-- Google 連線狀態行：已連線→帳號＋狀態燈；未連線→原地「連結」；
+               完全沒有 client（mode none）→ 原地貼 Client ID，重用精靈步驟②的
+               wizardSaveClientIdAndConnect（同一條加密儲存＋互動授權路徑） -->
+          {#if driveStatus?.connected}
+            <div class="conn-row">
+              <span class="dest-dot {connStatus?.drive === 'expired' ? 'warn' : 'ok'}" title={connStatus?.drive === 'expired' ? t('statusWarn') : t('statusOk')}>●</span>
+              <span class="conn-text" title={driveStatus.email ?? ''}>{driveStatus.email ?? t('wizConnected')}</span>
+              {#if connStatus?.drive === 'expired'}
+                <button class="mini" disabled={busy} onclick={connectDrive}>{t('reconnectBtn')}</button>
+              {/if}
+            </div>
+          {:else if driveStatus && !driveStatus.configured && !driveStatus.hasCustomId}
+            <div class="conn-row">
+              <span class="dest-dot off" title={t('statusOff')}>●</span>
+              <input
+                class="text"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder={t('clientIdPh')}
+                bind:value={clientIdInput}
+                disabled={busy}
+                onkeydown={(e) => e.key === 'Enter' && wizardSaveClientIdAndConnect()}
+              />
+              <span class="info" title={t('wizClientIdHelp')}>?</span>
+            </div>
             <div class="btn-row">
               <button
-                class="small"
-                disabled={!newLinkUrl.trim() || newLinkStatus?.level === 'bad'}
-                title={t('verifyTitleAttr')}
-                onclick={() => verifyLink(newLinkUrl.trim())}
+                class="small primary"
+                disabled={busy || !clientIdInput.trim()}
+                onclick={wizardSaveClientIdAndConnect}
               >
-                {t('verifyOpen')}
+                {t('connectBtn')}
               </button>
-              <button class="small primary" disabled={!newLinkUrl.trim()} onclick={addLink}>{t('add')}</button>
             </div>
-          </div>
+          {:else}
+            <div class="conn-row">
+              <span class="dest-dot off" title={t('statusOff')}>●</span>
+              <button class="secondary small" disabled={busy} onclick={connectDrive}>{t('connectBtn')}</button>
+            </div>
+          {/if}
+          {#if wizError}
+            <div class="hint warn-text">{wizError}</div>
+          {/if}
         {/if}
-        {#if linkHint}
-          <div class="hint warn-text">{linkHint}</div>
+
+        {#if archiveDest === 'ai'}
+          <!-- AI Desktop 既有三步連線卡：網址＋測試 → 資料夾下拉／新建 → 已連結摘要 -->
+          <div class="sub-title">AI Desktop<span class="info" title={t('aiDesktopInfo')}>?</span></div>
+          {#if settings.archive.aiDesktop.folderId}
+            <div class="hint">
+              {t('aiDesktopLinked', settings.archive.aiDesktop.folderName, settings.archive.aiDesktop.kbName)}
+              <button class="secondary small" onclick={changeAiFolder}>{t('aiDesktopChange')}</button>
+            </div>
+          {:else}
+            <input
+              type="text"
+              placeholder={t('aiDesktopUrlPh')}
+              bind:value={aiUrlInput}
+              disabled={aiBusy}
+              onkeydown={(e) => e.key === 'Enter' && connectAiDesktop()}
+            />
+            <button class="secondary small" disabled={aiBusy || !aiUrlInput.trim()} onclick={connectAiDesktop}>
+              {aiBusy ? t('aiDesktopConnecting') : t('aiDesktopConnect')}
+            </button>
+            {#if aiFolders}
+              <div class="hint">{aiFolders.length === 0 ? t('aiDesktopNoFolders') : t('aiDesktopPickFolder')}</div>
+              {#each aiFolders as f (f.folder_id)}
+                <button class="secondary small" onclick={() => selectAiFolder(f)}>
+                  {f.folder_name}（{f.kb_name}）
+                </button>
+              {/each}
+              <!-- ＋ 新增：後端一步建立 Drive 資料夾＋KB，建立後直接選用 -->
+              <input
+                type="text"
+                placeholder={t('aiDesktopNewFolderPh')}
+                bind:value={aiNewFolderName}
+                disabled={aiCreating}
+                onkeydown={(e) => e.key === 'Enter' && createAiFolder()}
+              />
+              <button class="secondary small" disabled={aiCreating || !aiNewFolderName.trim()} onclick={createAiFolder}>
+                {aiCreating ? t('aiDesktopCreating') : t('aiDesktopCreate')}
+              </button>
+            {/if}
+            {#if aiError}
+              <div class="hint" style="color: var(--danger, #e5484d)">{aiError}</div>
+            {/if}
+          {/if}
+        {:else}
+          <label class="field">
+            {t('subfolderLabel')}
+            <input class="text" bind:value={settings.archive.subfolder} onchange={scheduleSave} placeholder="Capyture" />
+          </label>
         {/if}
 
-        <label class="toggle sub no-margin">
-          <input type="checkbox" bind:checked={settings.archive.openDriveAfterSave} onchange={scheduleSave} />
-          {t('openAfterSaveShort')}
-          <span class="info" title={t('openAfterSave')}>?</span>
-        </label>
-
-        <div class="divider"></div>
-
-        <details class="inline-collapse">
-          <summary>{t('driveAdvTitle')}<span class="chev-sm">▾</span></summary>
+        <!-- 進階（單一收合區，預設收合）：sidecar、錄後開資料夾、手動 Drive 連結清單、
+             自訂 OAuth client——原「歸檔進階選項」＋「Drive 連線（進階）」兩區合併 -->
+        <details class="inline-collapse advanced">
+          <summary>{t('archiveAdvTitle')}<span class="chev-sm">▾</span></summary>
           <div class="inline-body">
             <label class="toggle sub no-margin">
-              <input type="checkbox" bind:checked={settings.archive.driveAuthEnabled} onchange={onDriveAuthToggle} />
-              {t('driveEnableToggle')}
-              <span class="info" title={t('driveEnableHint')}>?</span>
+              <input type="checkbox" bind:checked={settings.archive.writeSidecar} onchange={scheduleSave} />
+              {t('sidecarShort')}
+              <span class="info" title={t('sidecarToggle')}>?</span>
             </label>
-            {#if settings.archive.driveAuthEnabled}
-              {#if driveStatus?.hasCustomId}
-                <div class="id-row">
-                  <span class="hint">{t('clientIdSaved', driveStatus.customTail ?? '')}</span>
-                  <button class="mini danger" title={t('removeTitle')} disabled={busy} onclick={clearClientId}>✕</button>
-                </div>
-              {:else}
-                <input
-                  class="text"
-                  type="password"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder={t('clientIdPh')}
-                  bind:value={clientIdInput}
-                />
+
+            <label class="toggle sub no-margin">
+              <input type="checkbox" bind:checked={settings.archive.openDriveAfterSave} onchange={scheduleSave} />
+              {t('openAfterSaveShort')}
+              <span class="info" title={t('openAfterSave')}>?</span>
+            </label>
+
+            <div class="divider"></div>
+
+            <div class="sub-title">
+              {t('driveLinksTitle', settings.archive.driveLinks.length, MAX_DRIVE_LINKS)}
+              <span class="info" title={t('driveDesktopHint', settings.archive.subfolder || 'Capyture')}>?</span>
+            </div>
+
+            {#if settings.archive.driveLinks.length > 0}
+              <div class="links">
+                {#each settings.archive.driveLinks as l (l.url)}
+                  <div class="link-row">
+                    <input
+                      type="radio"
+                      name="activeLink"
+                      value={l.url}
+                      bind:group={settings.archive.activeDriveLink}
+                      onchange={scheduleSave}
+                    />
+                    {#if classifyDriveUrl(l.url).level === 'ok'}
+                      <span class="ok-dot" title={t('linkOkFolder')}>✓</span>
+                    {:else}
+                      <span class="warn-dot" title={t(classifyDriveUrl(l.url).msgKey)}>!</span>
+                    {/if}
+                    <a class="link-name" href={l.url} target="_blank" rel="noreferrer" title={l.url}>
+                      {l.name || l.url}
+                    </a>
+                    <button class="mini danger" title={t('removeTitle')} onclick={() => removeLink(l.url)}>✕</button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if settings.archive.driveLinks.length < MAX_DRIVE_LINKS}
+              <div class="add-link">
+                <input class="text" placeholder={t('linkNamePh')} bind:value={newLinkName} />
+                <input class="text" placeholder={t('linkUrlPh')} bind:value={newLinkUrl} />
+                {#if newLinkStatus}
+                  <div
+                    class="hint"
+                    class:warn-text={newLinkStatus.level !== 'ok'}
+                    class:ok-text={newLinkStatus.level === 'ok'}
+                  >
+                    {t(newLinkStatus.msgKey)}
+                  </div>
+                {/if}
                 <div class="btn-row">
-                  <button class="small primary" disabled={busy || !clientIdInput.trim()} onclick={saveClientId}>
-                    {t('save')}
+                  <button
+                    class="small"
+                    disabled={!newLinkUrl.trim() || newLinkStatus?.level === 'bad'}
+                    title={t('verifyTitleAttr')}
+                    onclick={() => verifyLink(newLinkUrl.trim())}
+                  >
+                    {t('verifyOpen')}
                   </button>
+                  <button class="small primary" disabled={!newLinkUrl.trim()} onclick={addLink}>{t('add')}</button>
                 </div>
-              {/if}
+              </div>
+            {/if}
+            {#if linkHint}
+              <div class="hint warn-text">{linkHint}</div>
+            {/if}
+
+            <div class="divider"></div>
+
+            <!-- 自訂 OAuth Client ID：已連線後想換 client／Google Cloud 專案時使用 -->
+            <div class="sub-title">
+              {t('customClientIdTitle')}
+              <span class="info" title={t('customClientIdHint')}>?</span>
+            </div>
+            {#if driveStatus?.hasCustomId}
+              <div class="id-row">
+                <span class="hint">{t('clientIdSaved', driveStatus.customTail ?? '')}</span>
+                <button class="mini danger" title={t('removeTitle')} disabled={busy} onclick={clearClientId}>✕</button>
+              </div>
+            {:else}
+              <input
+                class="text"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder={t('clientIdPh')}
+                bind:value={clientIdInput}
+              />
+              <div class="btn-row">
+                <button class="small primary" disabled={busy || !clientIdInput.trim()} onclick={saveClientId}>
+                  {t('save')}
+                </button>
+              </div>
             {/if}
           </div>
         </details>
-
-        {#if driveStatus?.configured}
-          <label class="toggle sub no-margin">
-            <input type="checkbox" bind:checked={settings.archive.uploadToDrive} onchange={onDriveUploadToggle} />
-            {t('uploadShort')}
-            <span class="info" title={t('uploadToggle')}>?</span>
-          </label>
-          {#if settings.archive.uploadToDrive}
-            {#if driveStatus?.connected}
-              <div class="hint ok-text">
-                {t('driveConnected', driveStatus.email ? ` ${driveStatus.email}` : '', settings.archive.subfolder || 'Capyture')}
-              </div>
-            {:else}
-              <button class="secondary small" disabled={busy} onclick={connectDrive}>{t('connectBtn')}</button>
-            {/if}
-          {/if}
-        {/if}
       {/if}
     </div>
   </details>
@@ -1170,8 +1683,10 @@
       </div>
 
       <div class="divider"></div>
-      <div class="hint">{t('estSize', estTypicalGbPerHour.toFixed(1), estCapGbPerHour.toFixed(1))}</div>
-      <div class="hint">{t('shortcutsHint')}</div>
+      <div class="hint">
+        {t('estSize', estTypicalGbPerHour.toFixed(1), estCapGbPerHour.toFixed(1))}
+        <span class="info" title={t('shortcutsHint')}>?</span>
+      </div>
     </div>
   </details>
 
@@ -2149,5 +2664,103 @@
   main[data-theme='capy'] .info {
     border-radius: 999px;
     background: #f2e3cb;
+  }
+
+  /* ---------- 目的地一行摘要＋狀態燈（C-1）／首次設定精靈（C-2） ---------- */
+  .dest-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    margin-top: 8px;
+    padding: 6px 8px;
+    background: var(--card-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    font-size: 12px;
+    text-align: left;
+  }
+  .dest-row:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .dest-dot {
+    font-size: 10px;
+    line-height: 1;
+  }
+  .dest-dot.ok {
+    color: var(--ok);
+  }
+  .dest-dot.warn {
+    color: var(--warn);
+  }
+  .dest-dot.off {
+    color: var(--text-faint);
+  }
+  .dest-text {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dest-pending {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--warn);
+  }
+  .wiz-dests {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  /* ---------- 設定區「錄影存到哪」三選一 segmented control ---------- */
+  .seg-row {
+    display: flex;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+  .seg-btn {
+    flex: 1;
+    padding: 7px 4px;
+    border-radius: 0;
+    border-right: 1px solid var(--border);
+    background: var(--card-inset);
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .seg-btn:last-child {
+    border-right: none;
+  }
+  .seg-btn:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .seg-btn.active {
+    background: var(--btn);
+    color: var(--text);
+    font-weight: 600;
+  }
+  /* Google 連線狀態行：狀態燈＋帳號（未連線時為原地連結按鈕／Client ID 輸入） */
+  .conn-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .conn-row .text {
+    flex: 1;
+    min-width: 0;
+  }
+  .conn-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+  }
+  main[data-theme='capy'] .dest-row {
+    border-radius: 999px;
   }
 </style>

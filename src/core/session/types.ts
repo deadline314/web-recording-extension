@@ -70,6 +70,14 @@ export interface RecordingResult {
   autoStopReason: string | null;
   /** Drive 上傳成功後的 webViewLink（未上傳為 undefined/null） */
   driveLink?: string | null;
+  /** Drive 上傳失敗已排入補上傳佇列（OPFS 暫存保留，連線恢復後自動重傳） */
+  uploadQueued?: boolean;
+  /** AI Desktop 回流（一次設定後自動）：轉錄已排入＋配對到的原始會議資訊 */
+  aiDesktop?: {
+    queued: boolean;
+    matchedTitle: string | null;
+    tags: string[];
+  } | null;
 }
 
 /** 會議歸檔中繼資料（可選） */

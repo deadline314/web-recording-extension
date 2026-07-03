@@ -88,6 +88,12 @@ export async function getRecordingFile(name: string): Promise<File> {
   return handle.getFile();
 }
 
+export async function getRecordingFileHandle(name: string): Promise<FileSystemFileHandle> {
+  const dir = await getRecordingsDir(false);
+  if (!dir) throw new AppError('OPFS_OPEN_FAILED', 'recordings dir missing');
+  return dir.getFileHandle(name);
+}
+
 /** 開錄前配額檢查；不足 throw OPFS_QUOTA */
 export async function assertEnoughQuota(): Promise<void> {
   try {

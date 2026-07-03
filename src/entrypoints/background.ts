@@ -19,10 +19,13 @@ import type {
 import { DRIVE_CLIENT_ID_SECRET, DriveAuth } from '@/core/auth/DriveAuth';
 import { fileExtensionFor } from '@/core/recording/codec';
 import { DriveClient } from '@/core/storage/drive/DriveClient';
+import { drainIngestQueue, enqueueIngest, pendingIngestCount } from '@/core/storage/ingestQueue';
+import { drainUploadQueue, enqueueUpload, pendingUploadCount, pendingUploadFileNames } from '@/core/storage/uploadQueue';
 import { deleteRecordingFile, getRecordingFile, listRecordingFiles } from '@/core/storage/opfsUtil';
 import type { Exporter } from '@/core/storage/exporters/Exporter';
 import { LocalDownloadExporter } from '@/core/storage/exporters/LocalDownload';
 import { broadcast, handleMessages, send } from '@/messaging/bus';
+import type { ConnectionStatus, QueueStatus } from '@/messaging/protocol';
 import { AppError, serializeError, type SerializedError } from '@/shared/errors';
 import { createLogger } from '@/shared/logger';
 import { setLocale, t } from '@/shared/i18n';
@@ -43,6 +46,8 @@ interface ActiveRecording {
   config: RecordingConfig;
   meta: MeetingMeta | null;
   startedAt: number;
+  /** 錄影開始時分頁的 URL——會議結束偵測用（離開會議頁 → 自動停止） */
+  startUrl: string | null;
 }
 
 export default defineBackground(() => {
@@ -187,9 +192,154 @@ export default defineBackground(() => {
       saving: { text: '...', color: '#1e88e5' },
       error: { text: '!', color: '#e53935' },
     };
-    const badge = map[state] ?? { text: '', color: '#000000' };
+    const badge = map[state];
+    if (!badge) {
+      // idle：交給警示 badge（token 過期／有待補上傳才亮黃點，否則清空）
+      void chrome.action.setBadgeText({ text: '' }).catch(() => {});
+      void applyAlertBadge();
+      return;
+    }
     void chrome.action.setBadgeText({ text: badge.text }).catch(() => {});
     void chrome.action.setBadgeBackgroundColor({ color: badge.color }).catch(() => {});
+  }
+
+  /** C-5：需要人工介入才亮的黃色警示 badge——token 過期（且有啟用上傳）
+   *  或佇列有待補上傳。只在 idle 顯示，錄影中／錯誤的 badge 優先。 */
+  async function applyAlertBadge(): Promise<void> {
+    if (sm.state !== 'idle') return;
+    try {
+      const [{ archive }, pending] = await Promise.all([loadSettings(), pendingUploadCount()]);
+      const uploadOn = archive.enabled && archive.uploadToDrive && archive.driveAuthEnabled;
+      const attention = pending > 0 || (uploadOn && connectionState.drive === 'expired');
+      void chrome.action.setBadgeText({ text: attention ? '!' : '' }).catch(() => {});
+      if (attention) void chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' }).catch(() => {});
+    } catch {
+      /* badge 純提示，失敗無妨 */
+    }
+  }
+
+  // ---------- 連線狀態常駐化（DESIGN.md §3.2；C-4） ----------
+  // background 是唯一負責「實際檢查」的人；popup 只讀快取（毫秒級、無 spinner）。
+  // 事件驅動更新：SW 啟動、錄影開始（pre-flight）、上傳前後、drain 前後；
+  // 另有 15 分鐘 alarm 兜底。快取存 chrome.storage.session，SW 回收後可還原。
+
+  const CONN_STATE_KEY = 'connection-state';
+  let connectionState: ConnectionStatus = { drive: 'off', aiDesktop: 'off', checkedAt: 0 };
+
+  /** SW 回收後從 session storage 還原快取（避免 popup 讀到全 off 的假狀態） */
+  async function restoreConnectionState(): Promise<void> {
+    try {
+      const res = await chrome.storage.session.get(CONN_STATE_KEY);
+      const st = res[CONN_STATE_KEY] as ConnectionStatus | undefined;
+      if (st && typeof st.checkedAt === 'number') connectionState = st;
+    } catch {
+      /* 讀不到就維持預設，等下一次 refresh */
+    }
+  }
+
+  async function persistConnectionState(): Promise<void> {
+    await chrome.storage.session.set({ [CONN_STATE_KEY]: connectionState }).catch(() => {});
+  }
+
+  async function queueStatus(): Promise<QueueStatus> {
+    return {
+      pendingUploads: await pendingUploadCount(),
+      pendingIngests: await pendingIngestCount(),
+    };
+  }
+
+  /** 狀態／佇列變化推播（popup 關著時靜默丟棄）＋ badge 重算 */
+  async function broadcastStatus(): Promise<void> {
+    try {
+      broadcast('popup', 'status/update', { connection: connectionState, queue: await queueStatus() });
+    } catch {
+      /* fire-and-forget */
+    }
+    void applyAlertBadge();
+  }
+
+  /** 事件驅動刷新連線狀態快取。fail-soft：永不 throw、不阻塞呼叫端主流程。 */
+  async function refreshConnectionState(reason: string): Promise<void> {
+    try {
+      const { archive } = await loadSettings();
+      const next: ConnectionStatus = { drive: 'off', aiDesktop: 'off', checkedAt: Date.now() };
+      // Drive：總開關有開才檢查；getToken(false) 靜默成敗 = ok / expired
+      const auth = new DriveAuth();
+      if (archive.driveAuthEnabled && (await auth.mode()) !== 'none') {
+        try {
+          await auth.getToken(false);
+          next.drive = 'ok';
+        } catch {
+          next.drive = 'expired';
+        }
+      }
+      // AI Desktop：設定有啟用才 probeHealth（內建 10s timeout）
+      const ai = archive.aiDesktop;
+      if (ai?.enabled && ai.baseUrl) {
+        try {
+          const { probeHealth } = await import('@/core/storage/aiDesktop');
+          next.aiDesktop = (await probeHealth(ai.baseUrl)).ok ? 'ok' : 'down';
+        } catch {
+          next.aiDesktop = 'down';
+        }
+      }
+      if (next.drive !== connectionState.drive || next.aiDesktop !== connectionState.aiDesktop) {
+        log.info(`connection state → drive=${next.drive} ai=${next.aiDesktop} (${reason})`);
+      }
+      connectionState = next;
+      await persistConnectionState();
+      // 佇列水位也可能同時變動（drain 前後）——一律推播讓 popup 拿最新快照
+      await broadcastStatus();
+    } catch (e) {
+      log.warn('refreshConnectionState failed (fail-soft)', e);
+    }
+  }
+
+  /** C-6 錄影前 pre-flight（DESIGN.md §3.3）：借使用者手勢靜默驗證 Drive
+   *  token；失敗只更新快取＋推播（popup 顯示一鍵重連），**絕不阻止錄影**。 */
+  async function preflightDriveToken(): Promise<void> {
+    try {
+      const { archive } = await loadSettings();
+      if (!(archive.enabled && archive.uploadToDrive && archive.driveAuthEnabled)) return;
+      let drive: ConnectionStatus['drive'];
+      try {
+        await new DriveAuth().getToken(false);
+        drive = 'ok';
+      } catch {
+        drive = 'expired';
+      }
+      if (drive !== connectionState.drive) {
+        connectionState = { ...connectionState, drive, checkedAt: Date.now() };
+        await persistConnectionState();
+      }
+      await broadcastStatus();
+    } catch (e) {
+      log.warn('pre-flight check failed (recording unaffected)', e);
+    }
+  }
+
+  /** C-3 補上傳統一入口：SW 啟動／alarm／popup 開啟／重新連線成功後呼叫。
+   *  同時只跑一輪（冪等）；結束後刷新狀態快取＋推播（drain 前後）。 */
+  let drainingUploads = false;
+  async function drainUploads(interactive = false, reason = ''): Promise<void> {
+    if (drainingUploads) return; // 避免 alarm 與 popup 同時觸發重複上傳
+    drainingUploads = true;
+    let hadPending = false;
+    try {
+      const before = await pendingUploadCount();
+      hadPending = before > 0;
+      if (hadPending) {
+        const left = await drainUploadQueue(interactive);
+        log.info(`upload drain (${reason}): ${before} → ${left} pending`);
+      }
+    } catch (e) {
+      log.warn('drainUploads failed (fail-soft)', e);
+    } finally {
+      drainingUploads = false;
+    }
+    // 佇列有動作才全量刷新（含 probeHealth）；否則只重算 badge
+    if (hadPending) void refreshConnectionState(`drain:${reason}`);
+    else void applyAlertBadge();
   }
 
   // ---------- 快照查詢 / 廣播 ----------
@@ -233,6 +383,9 @@ export default defineBackground(() => {
     meta: MeetingMeta | null;
     fileBaseName: string | null;
   }): Promise<void> {
+    // C-6 錄影前 pre-flight：目的地含 Drive → 背景靜默驗證 token。
+    // 不 await、不阻塞主流程；失敗也絕不阻止錄影開始（popup 只收到提示）。
+    void preflightDriveToken();
     sm.transition(payload.config.countdownSec > 0 ? 'countdown' : 'recording'); // guard：非 idle/error 直接 throw
     lastError = null;
     lastResult = null;
@@ -244,7 +397,12 @@ export default defineBackground(() => {
       config: payload.config,
       meta: payload.meta,
       startedAt: Date.now(),
+      startUrl: null,
     };
+    // 非同步補上分頁 URL（會議結束偵測的基準；失敗無妨，偵測自動停用）
+    void chrome.tabs.get(payload.tabId)
+      .then((tab) => { if (current && current.tabId === payload.tabId) current.startUrl = tab.url ?? null; })
+      .catch(() => {});
 
     // 倒數期間先把 offscreen 暖起來，遮蔽啟動延遲
     const offscreenReady = ensureOffscreen();
@@ -388,15 +546,23 @@ export default defineBackground(() => {
 
       // 可選：OAuth 直傳 Google Drive（失敗不影響本機檔案）
       let driveLink: string | null = null;
+      let aiMeta: { queued: boolean; matchedTitle: string | null; tags: string[] } | null = null;
+      let uploadQueued = false;
       if (archive.enabled && archive.uploadToDrive && archive.driveAuthEnabled) {
         try {
           uploadProgress = 0;
           pushUpdate();
           const drive = new DriveClient();
-          const folderId = await drive.ensureFolderPath([
-            sanitizeSegment(archive.subfolder) || 'Capyture',
-            sanitizeSegment(meta?.project ?? ''),
-          ]);
+          // AI Desktop 模式：直傳「已連動 KB」的資料夾（設定頁選定，一次設定）。
+          // 否則維持原本的 Capyture/<project> 路徑行為。
+          const ai = archive.aiDesktop;
+          const aiActive = !!(ai?.enabled && ai.baseUrl && ai.folderId);
+          const folderId = aiActive
+            ? ai.folderId
+            : await drive.ensureFolderPath([
+                sanitizeSegment(archive.subfolder) || 'Capyture',
+                sanitizeSegment(meta?.project ?? ''),
+              ]);
           const file = await getRecordingFile(payload.result.fileName);
           const uploaded = await drive.uploadResumable({
             file,
@@ -412,12 +578,78 @@ export default defineBackground(() => {
           if (archive.writeSidecar) {
             await drive.uploadSmallJson(`${sidecarBase}.meta.json`, sidecarJson, folderId);
           }
+          // AI Desktop 回呼：排入轉錄佇列＋帶錄影實際起迄（建立獨立的
+          // 「📹 會議錄影」事件，時間軸正確）；回傳的配對資訊回流到結果卡。
+          // 失敗絕不影響錄影結果——檔案已在 KB 資料夾，資料夾同步會補處理。
+          if (aiActive) {
+            const recStart = current?.startedAt ?? Date.now() - payload.result.durationMs;
+            const ingestParams = {
+              fileId: uploaded.id,
+              fileName: payload.result.fileName,
+              folderId: ai.folderId,
+              mimeType: config?.mimeType || 'video/webm',
+              recordingStartedAt: new Date(recStart).toISOString(),
+              recordingEndedAt: new Date(recStart + payload.result.durationMs).toISOString(),
+            };
+            try {
+              const { notifyIngest } = await import('@/core/storage/aiDesktop');
+              const token = await new DriveAuth().getToken(false);
+              const outcome = await notifyIngest(ai.baseUrl, token, ingestParams);
+              if (outcome) {
+                aiMeta = {
+                  queued: outcome.status === 'queued' || outcome.status === 'duplicate',
+                  matchedTitle: outcome.matched?.title ?? null,
+                  tags: outcome.matched?.tags ?? [],
+                };
+                // opportunistically flush any earlier failed callbacks now that
+                // the backend is reachable again.
+                void drainIngestQueue();
+              } else {
+                // reached the backend but it didn't confirm → persist for retry.
+                await enqueueIngest({ baseUrl: ai.baseUrl, ...ingestParams });
+                aiMeta = { queued: true, matchedTitle: null, tags: [] };
+              }
+            } catch (e) {
+              // backend unreachable / token issue → the file is safely in Drive;
+              // persist the callback so the event still gets created on retry.
+              log.warn('AI Desktop ingest callback failed — queued for retry', e);
+              await enqueueIngest({ baseUrl: ai.baseUrl, ...ingestParams }).catch(() => {});
+              aiMeta = { queued: true, matchedTitle: null, tags: [] };
+            }
+          }
         } catch (e) {
-          // 影片已在本機，上傳失敗只提示、不進 error 狀態
-          log.error('drive upload failed (local copy is safe)', e);
-          lastError = serializeError(e);
+          if (driveLink) {
+            // 主檔已上傳成功、只是後續加值（sidecar 等）失敗：照舊提示即可
+            log.error('post-upload extras failed (file already in Drive)', e);
+            lastError = serializeError(e);
+          } else {
+            // C-3：影片已在本機——上傳失敗不再只留 log，改排入補上傳佇列。
+            // OPFS 暫存保留（下方 cleanup 會跳過），連線恢復後自動重傳；
+            // 結果卡顯示「⏳ 已排入補上傳」而不是嚇人的錯誤。
+            log.error('drive upload failed — queued for re-upload (local copy is safe)', e);
+            const ai = archive.aiDesktop;
+            const aiActive = !!(ai?.enabled && ai.baseUrl && ai.folderId);
+            const recStart = current?.startedAt ?? Date.now() - payload.result.durationMs;
+            await enqueueUpload({
+              fileName: payload.result.fileName,
+              mimeType: config?.mimeType || 'video/webm',
+              folderId: aiActive ? ai.folderId : null, // null = 補上傳時走 ensureFolderPath 路徑模式
+              subfolder: sanitizeSegment(archive.subfolder) || 'Capyture',
+              project: sanitizeSegment(meta?.project ?? ''),
+              aiActive,
+              aiBaseUrl: ai?.baseUrl ?? '',
+              aiFolderId: ai?.folderId ?? '',
+              recordingStartedAt: new Date(recStart).toISOString(),
+              recordingEndedAt: new Date(recStart + payload.result.durationMs).toISOString(),
+              writeSidecar: !!archive.writeSidecar,
+              sidecarJson,
+            });
+            uploadQueued = true;
+          }
         } finally {
           uploadProgress = null;
+          // 上傳前後刷新連線狀態快取（C-4；fail-soft、不阻塞收尾流程）
+          void refreshConnectionState('after-upload');
         }
       }
 
@@ -425,12 +657,15 @@ export default defineBackground(() => {
       if (archive.enabled && archive.openDriveAfterSave && archive.activeDriveLink) {
         void chrome.tabs.create({ url: archive.activeDriveLink }).catch(() => {});
       }
-      // 匯出成功才刪暫存
-      await send('offscreen', 'rec/cleanup', {
-        blobUrl: payload.blobUrl,
-        fileName: payload.result.fileName,
-      }).catch((e) => log.warn('cleanup failed', e));
-      lastResult = { ...payload.result, driveLink };
+      // 匯出成功才刪暫存；已排入補上傳時**保留 OPFS 檔**（成功重傳後才由
+      // drainUploadQueue 清理；blobUrl 隨 offscreen 關閉自動釋放，不會洩漏）
+      if (!uploadQueued) {
+        await send('offscreen', 'rec/cleanup', {
+          blobUrl: payload.blobUrl,
+          fileName: payload.result.fileName,
+        }).catch((e) => log.warn('cleanup failed', e));
+      }
+      lastResult = { ...payload.result, driveLink, aiDesktop: aiMeta, uploadQueued };
       if (payload.result.autoStopReason) {
         lastError = {
           code: payload.result.autoStopReason as SerializedError['code'],
@@ -462,7 +697,14 @@ export default defineBackground(() => {
   // ---------- 孤兒檔 ----------
 
   async function listOrphans(): Promise<OrphanFile[]> {
-    return listRecordingFiles(current?.fileName ?? null);
+    const files = await listRecordingFiles(current?.fileName ?? null);
+    // 補上傳佇列中的檔案不是孤兒：保留給 drainUploadQueue，避免使用者誤刪
+    try {
+      const queued = new Set(await pendingUploadFileNames());
+      return queued.size > 0 ? files.filter((f) => !queued.has(f.name)) : files;
+    } catch {
+      return files;
+    }
   }
 
   async function exportOrphan(name: string): Promise<void> {
@@ -476,6 +718,32 @@ export default defineBackground(() => {
       if (!sessionActive) await closeOffscreen();
     }
   }
+
+  // ---------- 會議結束偵測（DESIGN.md §16） ----------
+  // 錄影中的分頁從「會議頁」導航到「非會議頁」（散會後跳回首頁/關閉視訊）
+  // → 自動停止並存檔，避免錄到散會後的閒置畫面、也免去手動操作。
+  // 比對基準 = 錄影開始時的 URL；patterns 沿用 meetingPrompt 設定。
+  // 分頁直接關閉的情況由 capture stream 結束處理（既有行為，不在此重複）。
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!current || tabId !== current.tabId || !changeInfo.url) return;
+    if (sm.state !== 'recording' && sm.state !== 'paused') return;
+    const startUrl = current.startUrl;
+    if (!startUrl) return; // 沒抓到起始 URL → 偵測停用（fail-safe：不誤停）
+    void (async () => {
+      try {
+        const { meetingPrompt } = await loadSettings();
+        const patterns = meetingPrompt?.patterns ?? [];
+        const wasMeeting = patterns.some((p) => startUrl.includes(p));
+        const stillMeeting = patterns.some((p) => changeInfo.url!.includes(p));
+        if (wasMeeting && !stillMeeting) {
+          log.info('meeting page left — auto-stopping recording', changeInfo.url);
+          await stopSession();
+        }
+      } catch (e) {
+        log.warn('meeting-end detection failed (recording continues)', e);
+      }
+    })();
+  });
 
   // ---------- 訊息接線 ----------
 
@@ -500,6 +768,7 @@ export default defineBackground(() => {
     'session/ackError': () => {
       lastError = null;
       sm.tryTransition('idle');
+      pushUpdate();  // broadcast the cleared error so the popup banner closes
     },
     'rec/finalized': (payload) => onFinalized(payload),
     'rec/fatal': (payload) => onFatal(payload),
@@ -524,7 +793,19 @@ export default defineBackground(() => {
     'drive/connect': async () => {
       const auth = new DriveAuth();
       await auth.getToken(true); // 互動式：可能跳 Google 同意畫面
+      // 重新連線成功 → 立即補上傳佇列＋刷新狀態快取（C-3/C-4；不阻塞回應）
+      void drainUploads(true, 'drive-connect');
+      void refreshConnectionState('drive-connect');
       return { email: await auth.getEmail() };
+    },
+    // C-4：popup 只讀快取（毫秒級），實際檢查一律由 background 事件驅動
+    'status/get': () => connectionState,
+    // C-3：補送佇列水位（popup「⏳ N 部錄影待補上傳」＋精靈/摘要顯示）
+    'queue/status': () => queueStatus(),
+    // popup 開啟時觸發補上傳（interactive 可跳授權）；drain 可能要傳大檔，
+    // 立即回應、背景進行，結果由 status/update 推播回來
+    'queue/drain': ({ interactive }) => {
+      void drainUploads(interactive, 'popup');
     },
     'drive/status': async () => {
       const { archive } = await loadSettings();
@@ -554,6 +835,26 @@ export default defineBackground(() => {
       }
       // 換 ID 後舊 token 必然失效：清除快取
       await chrome.storage.session.remove('drive-webauth-token').catch(() => {});
+    },
+    'aidesktop/folders': async ({ baseUrl }) => {
+      // 一次性設定流程：health 驗證網址 → 互動式取 token → 拉已連動資料夾。
+      // host permission 已由 popup 在使用者手勢中請求。
+      const { probeHealth, fetchLinkedFolders } = await import('@/core/storage/aiDesktop');
+      const health = await probeHealth(baseUrl);
+      if (!health.ok) {
+        const key =
+          health.kind === 'notfound' ? 'aiDesktopHealth404'
+          : health.kind === 'notai' ? 'aiDesktopHealthNotAi'
+          : 'aiDesktopUnreachable';
+        throw new Error(`${t(key)}（${health.detail}）`);
+      }
+      const token = await new DriveAuth().getToken(true);
+      return fetchLinkedFolders(baseUrl, token);
+    },
+    'aidesktop/createFolder': async ({ baseUrl, name }) => {
+      const { createLinkedFolder } = await import('@/core/storage/aiDesktop');
+      const token = await new DriveAuth().getToken(true);
+      return createLinkedFolder(baseUrl, token, name);
     },
     'orphan/list': () => listOrphans(),
     'orphan/export': ({ name }) => exportOrphan(name),
@@ -655,6 +956,31 @@ export default defineBackground(() => {
       }
     })
     .catch(() => {});
+
+  // --- AI Desktop ingest retry: re-deliver any failed callbacks so a recording
+  //     that reached Drive always ends up with its calendar event. Triggered on
+  //     SW wake, browser startup, and a periodic alarm (idempotent server-side). ---
+  void drainIngestQueue();
+  chrome.runtime.onStartup?.addListener(() => void drainIngestQueue());
+  // --- C-3/C-4：檔案級補上傳＋連線狀態常駐化。SW 醒來先還原快取再刷新、
+  //     順手補上傳；periodic alarm 兜底（上傳 10 分鐘、狀態 15 分鐘）。 ---
+  void restoreConnectionState().then(() => {
+    void refreshConnectionState('sw-start');
+    void drainUploads(false, 'sw-start');
+  });
+  chrome.runtime.onStartup?.addListener(() => void drainUploads(false, 'browser-start'));
+  try {
+    chrome.alarms?.create('ai-ingest-retry', { periodInMinutes: 5 });
+    chrome.alarms?.create('ai-upload-retry', { periodInMinutes: 10 });
+    chrome.alarms?.create('conn-refresh', { periodInMinutes: 15 });
+    chrome.alarms?.onAlarm.addListener((a) => {
+      if (a.name === 'ai-ingest-retry') void drainIngestQueue();
+      if (a.name === 'ai-upload-retry') void drainUploads(false, 'alarm');
+      if (a.name === 'conn-refresh') void refreshConnectionState('alarm');
+    });
+  } catch (e) {
+    log.warn('retry alarm setup failed', e);
+  }
 
   log.info('background ready');
 });

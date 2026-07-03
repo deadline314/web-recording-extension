@@ -15,6 +15,22 @@ import type { SerializedError } from '@/shared/errors';
 
 export type Target = 'background' | 'offscreen' | 'popup';
 
+/** 連線狀態常駐快取（background 維護，popup 只讀；DESIGN.md §3.2） */
+export type DriveConnState = 'ok' | 'expired' | 'off';
+export type AiDesktopConnState = 'ok' | 'down' | 'off';
+export interface ConnectionStatus {
+  drive: DriveConnState;
+  aiDesktop: AiDesktopConnState;
+  /** 最近一次實際檢查的時間（epoch ms；0 = 尚未檢查過） */
+  checkedAt: number;
+}
+
+/** 補送佇列水位（badge 與 popup「⏳ 待補上傳」顯示用） */
+export interface QueueStatus {
+  pendingUploads: number;
+  pendingIngests: number;
+}
+
 /** ---- background 收的訊息 ---- */
 export interface BackgroundRequests {
   'session/start': {
@@ -66,6 +82,25 @@ export interface BackgroundRequests {
   };
   /** 儲存（加密）/清除（null）使用者自己的 client ID */
   'drive/setClientId': { payload: { clientId: string | null }; response: void };
+  /** AI Desktop：驗證網址＋取得「已連動 KB 的 Drive 資料夾」清單（token 由 background 取得） */
+  'aidesktop/folders': {
+    payload: { baseUrl: string };
+    response: {
+      email: string;
+      folders: { kb_id: string; kb_name: string; folder_id: string; folder_name: string }[];
+    };
+  };
+  /** AI Desktop：建立新資料夾（Drive folder＋KB 一次完成），回傳可直接選用的項目 */
+  'aidesktop/createFolder': {
+    payload: { baseUrl: string; name: string };
+    response: { kb_id: string; kb_name: string; folder_id: string; folder_name: string };
+  };
+  /** 連線狀態快取查詢（毫秒級，只讀快取、不觸發任何網路檢查） */
+  'status/get': { payload: void; response: ConnectionStatus };
+  /** 補送佇列水位查詢（上傳佇列＋ingest 佇列） */
+  'queue/status': { payload: void; response: QueueStatus };
+  /** 觸發補上傳（popup 開啟時呼叫；interactive 允許跳 OAuth 授權）——fire-and-forget，立即回應 */
+  'queue/drain': { payload: { interactive: boolean }; response: void };
   'orphan/list': { payload: void; response: OrphanFile[] };
   'orphan/export': { payload: { name: string }; response: void };
   'orphan/delete': { payload: { name: string }; response: void };
@@ -93,6 +128,8 @@ export interface OffscreenRequests {
 /** ---- popup 收的廣播（fire-and-forget） ---- */
 export interface PopupBroadcasts {
   'session/update': { payload: SessionSnapshot; response: void };
+  /** 連線狀態／佇列變化推播（popup 開著時即時更新狀態燈，關著時靜默丟棄） */
+  'status/update': { payload: { connection: ConnectionStatus; queue: QueueStatus }; response: void };
 }
 
 export type RequestMapOf<T extends Target> = T extends 'background'
