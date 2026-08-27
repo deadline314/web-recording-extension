@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Capyture"
+    "message": "BSOS Record"
   },
   "extDesc": {
-    "message": "Um gravador de guias calmo como uma capivara: MP4, arquivo de reuniões, upload ao Drive, pouca memória."
+    "message": "Gravador de guias com três níveis de qualidade: MP4, arquivo de reuniões, upload ao Drive, pouca memória."
   },
   "cmdStop": {
     "message": "Parar e salvar"

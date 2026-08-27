@@ -4,6 +4,219 @@
 > **每次改動都必須同步更新 `package.json` 版號與本檔**——manifest 版號取自
 > package.json，這是使用者分辨「裝到的是哪一版」的唯一依據。
 
+## 1.6.0 — 2026-08-28
+
+1.5.1 之後累積的三批改動，一次發佈：popup UI/UX 依設計稿改版、新增「分頁靜音
+自動結束錄影」，以及兩輪架構稽核的修正。
+
+> **設定完全相容**：schema 仍為 v4、欄位與預設值皆未變動，不會觸發任何遷移。
+> 已設定的 Client ID／Client Secret、AI Desktop 網址與歸檔資料夾、Google Drive
+> 歸檔資料夾、儲存位置、語言與主題全部原封不動保留。
+
+### 架構稽核
+
+出貨前的架構稽核。修掉設定被覆蓋的風險、靜音偵測的誤停風險、一個既有的寫檔
+重試缺陷，並補上「錄影自己停了卻沒說明」的最後一條路徑。功能行為不變。
+
+#### Fixed
+- **設定讀取失敗時不再把預設值寫回去蓋掉既有設定**：`loadSettings()` 永不 throw，
+  讀失敗回傳的是預設值而非使用者資料；popup 拿到後只要動任何一個開關，
+  整包預設值就會被寫回，已連好的 Client ID／Secret、AI Desktop 歸檔資料夾
+  全數消失。現在讀取沒成功過就一律禁止寫入（`settingsReadOk()`），並在 popup
+  顯示「本次變更不會被保存」的橫幅——寧可設定不生效，也不能刪掉既有設定。
+- **離開會議頁自動停止後不再毫無說明**：這條既有路徑過去用無原因碼的一般停止，
+  錄影自己停了、使用者不知道為什麼。現在回報 `MEETING_ENDED`，比照其他自動停止
+  顯示黃色橫幅與「知道了」。
+- **靜音偵測不再把「量不到」當成「沒聲音」**。以下三種情況都會讓 analyser 讀到
+  零，過去會被誤判為靜音而砍掉錄影，現在一律視為「無從判斷」並歸零重算：
+  `AudioContext` 不在 `running`、`getByteTimeDomainData` 拋錯、來源音軌已不是
+  `live`。這是本功能最糟的失效模式，三道都擋在 `getDetectionSample()` 裡。
+- **音量條讀取失敗與真實靜音分開**：`#levelOf()` 改回傳 `number | null`，
+  音量條仍以 0 顯示（視覺無變化），偵測則據此判斷是否可用。
+- **OPFS 寫入重試不再可能寫重複位元組**：`OpfsSink` 的單次重試過去直接重寫整個
+  chunk，若第一次已寫進一部分才拋錯，那段位元組會出現兩次、產出播不動的檔案。
+  現在重試前先 `seek()` 回最後一個確定寫好的位移。
+- 移除 `RecordingSession` 中宣告與釋放都在、卻從未被指派的
+  `#onDeviceChange` 死碼。
+
+#### Changed
+- **工具列圖示換成設計稿的品牌 R 標**（`img/bsos_mark.svg`）：紅色漸層字面 +
+  深色外框 + 白色底面，重新產生 16/32/48/128。沿用既有規則——同一張圖要同時
+  貼在淺色與深色工具列上，深色工具列靠白色底面看得見、淺色工具列靠外框看得
+  見。16/32px 額外描邊補粗骨架，否則細線在小尺寸會整條消失。
+- selfcheck 擴充為 13 項並改名 `scripts/selfcheck.mjs`（原
+  `silence-watcher.selfcheck.mjs`）。除了純邏輯，現在也驗出貨設定值的合理性，
+  以及每個自動停止錯誤碼在 8 語系的文案完整性與佔位符一致性。
+
+### 分頁靜音自動結束錄影
+
+新增「分頁靜音自動結束錄影」。忘了按停止不再產生一路錄到磁碟滿的檔案。
+錄製、上傳、佇列等既有流程與設定 schema 皆未變動。
+
+#### Added
+- **靜音自動結束**：分頁連續 5 分鐘沒有聲音，自動結束錄影並存檔。開錄後前
+  5 分鐘為寬限期（「先按錄影、再進會議室」不會被切掉），因此最快也要滿 10 分鐘
+  才可能觸發。走的是既有的自動停止路徑，Drive 直傳、AI Desktop 轉錄回流、
+  `.meta.json`、「最近錄製」全部照常。
+- **訊號源退化鏈**：規則只有一條——「音訊來源存在且音量大於 0」。分頁優先，
+  分頁不可用才退麥克風，兩者都沒有就整個停用。因此「分頁沒有音軌」「關掉分頁
+  音訊」「音量滑桿拉到 0」「麥克風錄到一半被拔」全部自動涵蓋，不會誤停。
+  來源每 0.5 秒現場重算，不綁死在開錄當下。
+- **錄製中說明 Hover**：計時器旁新增資訊點，說明靜音自動結束的條件。
+- **未讀提示 badge**：idle 時若有尚未按「知道了」的訊息（靜音／分頁關閉自動停止
+  等），工具列圖示亮黃色 `!`。popup 關著時這是唯一的視覺訊號。
+
+#### Changed
+- **自動停止的橫幅由紅改黃**：`TAB_CLOSED`（分頁關閉）與 `SILENCE_TIMEOUT`
+  歸類為 `AUTO_STOP_CODES`，檔案都已完整存檔，語氣是提示不是錯誤。
+  文案與「知道了」按鈕不變。
+- **錯誤訊息可帶參數**：`errorMessage(code, ...args)` 比照 `t()` 替換 `{0}`。
+  靜音逾時的分鐘數因此由常數帶入文案，不再寫死在各語系翻譯裡。
+
+#### Notes
+- 本版固定 5 分鐘、預設開啟、**不提供設定項**，設定 schema 未動（仍為 v4）。
+  政策常數集中在 `src/shared/silence.ts`，日後要開放只需把它改成從 settings 讀。
+- 偵測邏輯抽成 `SilenceWatcher`（零 import 的純邏輯），附零依賴自我檢查：
+  `npm run selfcheck`。
+- 設計決策與被否決的方案記錄於 `docs/design/silence-auto-stop.md`。
+
+### popup UI/UX 改版
+
+依設計稿「Capyture Popup」重做 popup 的 UI/UX，並補上一輪架構稽核發現的
+穩定性問題。錄影、上傳、佇列等底層流程不變。
+
+#### Added
+- **主畫面「儲存位置」資訊列**：`儲存位置：本機 / 下載 / BSOS Record`，
+  直接顯示這支錄影會落在哪裡；雲端目的地時尾巴接的是歸檔資料夾名稱。
+- **一鍵重新連線圖示**：儲存位置為雲端且沒設 Client Secret（token 約一小時
+  就過期）或連線已過期時，資訊列右側出現重新連線按鈕，不必再進設定頁。
+- **最近錄製**：主畫面底部可展開最近 8 筆錄影；雲端錄影開 Drive 連結、
+  本機錄影開下載資料夾。清單由 background 在存檔完成時寫入
+  `chrome.storage.local`（`src/shared/recent.ts`）。
+- **說明 Hover**：儲存位置、麥克風裝置、主題、語言、影片畫質、格式都補上
+  資訊點。資訊點是 `<button>`，滑鼠 hover 與鍵盤 focus 都看得到，
+  螢幕閱讀器讀得到 `aria-label`。
+- **渲染錯誤保底**（`<svelte:boundary>`）：popup 單一元件出錯不再整片空白，
+  會顯示訊息與重試按鈕；錄影跑在 offscreen，完全不受影響。
+
+#### Changed
+- **設定頁第一層**：儲存位置、麥克風裝置、主題、語言四項移到最上層，
+  統一為下拉式選單；儲存位置下方即時顯示對應的儲存路徑，未連線則顯示
+  紅字引導到「連線設定」。
+- **連線設定**：Google Drive／AI Desktop 兩個分頁下方各自顯示連線狀態膠囊；
+  連線完成後才出現「歸檔資料夾」，而該設定就是儲存位置資訊的來源。
+  Google Drive 未連線時切到 AI Desktop 分頁會直接擋下並說明原因。
+- **存檔完成改用 toast**（「頁面儲存完成」，2.4 秒後消失），移除常駐的灰底
+  結果卡，減少畫面殘留訊息。
+- **音量滑桿移到各音訊開關正下方**，錄製中仍可即時調整；錄製中鎖定的只有
+  兩個音訊開關與儲存位置下拉。
+- **主畫面版面依設計稿重排**：品牌字標（深色模式自動換圖）、錄製按鈕移到
+  分頁標題正下方、音訊卡片標題與資訊點樣式對齊設計稿。
+
+#### Fixed
+- **首次連線 Google Drive 會鎖死**：`drive/status` 以 `archive.driveAuthEnabled`
+  當連線狀態的前置條件，但那個旗標又要等「儲存位置選成 Drive」才會打開，
+  而儲存位置又要等連線成功才能選——三者互相等待，永遠連不上。
+  改為只看「有沒有可用的 client ID」；連結帳號時同步把旗標打開。
+- **Drive 上傳可能永久卡住**：`fetch` 沒有預設逾時，網路半斷（TCP 卡住不
+  RST）時 promise 永遠 pending，`saving` 狀態與補上傳佇列一起停擺。
+  所有 Drive 請求改走 `AbortController`（中繼 API 30 秒、8MB 分段 120 秒），
+  逾時後照原本的退避 + 斷點續傳路徑重試，不會重頭傳。
+- **`bus.send` 的逾時計時器未清除**：部分呼叫逾時長達 10 分鐘
+  （`orphan/export`），回應到達後 callback 與 closure 仍活到逾時為止。
+- **訊息 handler 的 `sendResponse` 可能被呼叫兩次或對已關閉的接收端呼叫**，
+  會冒出未捕捉例外並讓該 context 的訊息通道連帶失效；改為單次回應 + 保護。
+- **offscreen 音量推送 Port 可能疊加**：popup 快速開關時舊 Port 的
+  `onDisconnect` 不保證先到，會留下多個 20Hz timer。改為同時只保留一條，
+  且沒有音源時完全不送訊息。
+- **中斷 AI Desktop 時目的地判斷用到已被改動的 derived 值**，導致回退目的地
+  可能不如預期；改為在改動設定前先取值。
+- 連線設定切換分頁時清空共用的「新增資料夾」輸入與錯誤訊息。
+- 自繪下拉補回原生 `<select>` 的鍵盤操作（↑／↓／Home／End／Esc、focus 歸位）。
+
+- 工具列 icon 的 tooltip 從 `Tab Recorder` 改為 `BSOS Record`
+  （manifest 的 `action.default_title` 取自 popup 的 `<title>`）。
+
+#### Removed
+- `aiDesktop.checkHealth`（已被 `probeHealth` 取代的死碼）。
+- popup 的檔名輸入欄與會議 ID／專案欄位——設計稿已無此區塊，檔名固定沿用
+  分頁標題（存檔命名規則不變）。
+
+## 1.5.1 — 2026-08-18
+
+### Changed
+- **工具列 icon 換成等角立體 R 標**（`img/bsos_r.svg`）：所有邊落在 30° 角度格
+  上（0°／30°／60°／90°／120°／150°），重新產生 16/32/48/128。沿用既有的
+  「深色外框＋白色填色」規則，同一張圖在淺色與深色工具列都看得見。16px 另外
+  加粗描邊——原始線寬只有字高的 4.9%，換算後不到 1px 會整條消失。
+- **popup header 標誌同步換成同一個 R**：原本 header 另外畫了一個直立實心
+  「R」（垂直／水平／45°），跟工具列 icon 是兩套圖形。現在統一成等角立體 R，
+  只留線條吃 currentColor，深／淺色主題都跟得上。
+
+## 1.5.0 — 2026-08-04
+
+UI 全面改版（依 Figma 原型「Copyture popup prototype」重構 popup 介面層；
+錄影、上傳、佇列等底層邏輯不動）：
+
+### Added
+- **新版品牌視覺**：header 改用 `capyture_logo.svg` 字標（深色模式自動換
+  `capyture_logo_D.svg`）；錄影中顯示 `REC_1.svg` 標記；工具列 icon 由
+  `normal.svg` 重新產生（16/32/48/128）。
+- **設定 → 連線設定**：Google Drive／AI Desktop 兩個分頁。AI Desktop 可填
+  三個參數（網址＋Client ID＋Client Secret）；Client ID/Secret 與 Google Drive
+  分頁共用同一份加密儲存，任一邊填過另一邊即顯示已填好（僅遮罩狀態，
+  不回顯明文）。AI Desktop 網址輸入即持久化，之後不必重填。
+- **首頁「檔案與歸檔」**：檔名、Google Drive 資料夾連結（「新增資料夾」
+  點選後才展開輸入格）、會議歸檔開關與「檔案儲存位置」三選一
+  （本機｜Google Drive｜AI Desktop，各自帶已連線/未連線標示）；
+  點到未連線的目的地直接跳到「連線設定」對應分頁。
+
+### Changed
+- **Drive 權限升級：`drive.file` → 完整 `drive` scope**——「檔案儲存位置＝
+  Google Drive」的資料夾下拉清單可列出並上傳到使用者自己 Drive 的資料夾
+  （AI Desktop 模式維持只列 Capyture 建立的資料夾）。既有使用者的
+  Client ID／Secret／AI Desktop 設定完全保留；只需重新連結 Google 帳號一次
+  取得新 scope（清單 403 時自動清除舊 token 與 refresh token，
+  一鍵「重新連線」即恢復；上傳功能在重新授權前照常運作）。
+- 「Google Drive 資料夾連結」改為下拉選單（不再顯示 0/50 計數與手動貼連結；
+  舊的連結清單資料保留於設定中不會遺失），右上角「新增資料夾」點選後
+  出現名稱輸入格，直接在 Drive／AI Desktop 建立並選用。
+- 上傳目的地優先序：AI Desktop 連動資料夾 → 使用者選定的 Drive 資料夾 →
+  傳統 Capyture/<project> 路徑（未選資料夾時行為與舊版一致）。
+- 設定頁改為手風琴結構，順序：主題 → 麥克風 → 連線設定 → 錄製設定 →
+  會議錄影提醒。
+- 「進階設定」改名「錄製設定」；`詢問儲存位置` 文案改為
+  「錄製完畢後儲存本機檔案儲存位置」。
+- 主題精簡為 跟隨系統／淺色／深色（schema v3 遷移：舊 6 色自動映射，
+  淺色系→淺色、深色系→深色）；工具列圖示不再隨主題切換。
+
+### Removed
+- 進階歸檔設定區塊（功能移入首頁「檔案與歸檔」）；首次設定精靈；
+  麥克風收音模式選單（底層 processing 設定保留）；主題的字體大小與
+  主頁音訊呈現方式；`加入會議ID（自動偵測）`與`建立子資料夾`勾選。
+
+## 1.4.0 — 2026-07-21
+
+custom 模式免重登（使用者回饋：Drive 連線每小時／每次重開瀏覽器就要重新登入）：
+
+### Added
+- **選填 Client Secret → Refresh Token 長效授權**：設定 → 自訂 OAuth Client ID
+  下新增選填 Client Secret 欄位（同 ID 走 secrets AES-GCM 加密、存檔即清空輸入框、
+  永不回顯）。有 secret 時 `DriveAuth` 改走 Authorization Code Flow + PKCE
+  （`access_type=offline`、互動授權帶 `prompt=consent`），首次重新授權後取得
+  refresh token（加密存本機），之後 access token 全程靜默續期——不再依賴
+  Google session cookie，也不再要求重新登入。refresh token 失效（invalid_grant）
+  時自動清除並退回授權流程；網路暫時性錯誤保留 refresh token 待重試（15s 逾時）。
+- `drive/setClientSecret` 訊息；`drive/status` 回傳 `hasCustomSecret`／
+  `hasRefreshToken`（UI 顯示「長效授權已啟用」）。
+- 8 語系新增 clientSecret* 字串。
+
+### Changed
+- **無 secret 行為完全不變**（implicit flow 向後相容），既有使用者不受影響。
+- 換 client ID 或 secret 時一併清除 access token 快取與 refresh token
+  （`resetDriveWebAuth`）；移除 client ID 時連同 secret 一併清除。
+- 靜默取 token 加入併發去重（上傳佇列／狀態檢查同時要 token 只跑一條流程）。
+
 ## 1.3.0 — 2026-07-02
 
 popup「會議歸檔」設定區資訊架構重整（使用者回饋：機制開關太多，

@@ -74,7 +74,11 @@ export function t(key: DictKey, ...args: (string | number)[]): string {
   return s;
 }
 
-/** 錯誤碼 → 使用者可讀的在地化訊息 */
-export function errorMessage(code: ErrCode): string {
-  return t(`err_${code}` as DictKey);
+/**
+ * 錯誤碼 → 使用者可讀的在地化訊息。
+ * 額外參數比照 t() 替換 {0}/{1}…；訊息裡沒有佔位符就自然被忽略，
+ * 因此呼叫端可以無條件把常用數值（例如靜音逾時分鐘數）一併帶上。
+ */
+export function errorMessage(code: ErrCode, ...args: (string | number)[]): string {
+  return t(`err_${code}` as DictKey, ...args);
 }

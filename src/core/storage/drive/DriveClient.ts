@@ -10,7 +10,7 @@
  */
 import { AppError } from '@/shared/errors';
 import { createLogger } from '@/shared/logger';
-import { DriveAuth } from '@/core/auth/DriveAuth';
+import { DriveAuth, resetDriveWebAuth } from '@/core/auth/DriveAuth';
 
 const log = createLogger('drive');
 
@@ -19,12 +19,36 @@ const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 /** 256KB 的倍數（resumable 規格要求） */
 const CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_RETRIES = 5;
+/** 中繼 API（查詢／建資料夾／開 session）逾時 */
+const API_TIMEOUT_MS = 30_000;
+/** 單一 8MB 分段的上傳逾時：慢速上行也要留餘裕，但不能無限等 */
+const CHUNK_TIMEOUT_MS = 120_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 帶逾時的 fetch。fetch 本身沒有預設逾時——網路半斷（TCP 卡住不 RST）時
+ * promise 會永遠 pending，上層的 saving 狀態就此卡死、佇列也不會往前走。
+ * AbortController 是唯一能真正中止請求並釋放連線的方式。
+ */
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface DriveUploadResult {
   id: string;
   webViewLink: string | null;
+}
+
+export interface DriveFolder {
+  id: string;
+  name: string;
 }
 
 export class DriveClient {
@@ -33,10 +57,14 @@ export class DriveClient {
   /** 帶 token 的 fetch；401 自動刷新重試一次 */
   async #authedFetch(url: string, init?: RequestInit, retryOn401 = true): Promise<Response> {
     const token = await this.#auth.getToken(false);
-    const res = await fetch(url, {
-      ...init,
-      headers: { ...(init?.headers as Record<string, string>), Authorization: `Bearer ${token}` },
-    });
+    const res = await fetchWithTimeout(
+      url,
+      {
+        ...init,
+        headers: { ...(init?.headers as Record<string, string>), Authorization: `Bearer ${token}` },
+      },
+      API_TIMEOUT_MS,
+    );
     if (res.status === 401 && retryOn401) {
       log.warn('401 — refreshing token');
       await this.#auth.invalidate(token);
@@ -80,6 +108,36 @@ export class DriveClient {
     return ((await created.json()) as { id: string }).id;
   }
 
+  /** 列出使用者「我的雲端硬碟」根目錄下的資料夾（依名稱排序）。
+   *  403（insufficientPermissions：舊 drive.file token）→ 丟 DRIVE_AUTH_FAILED，
+   *  UI 引導重新連結 Google 帳號以取得新 scope。 */
+  async listFolders(): Promise<DriveFolder[]> {
+    const q = encodeURIComponent(
+      `'root' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`,
+    );
+    const res = await this.#authedFetch(
+      `${API}/files?q=${q}&fields=files(id,name)&orderBy=name&pageSize=200`,
+    );
+    if (res.status === 403) {
+      // 舊 token 的 scope 不足（drive.file → drive 升級）：連 refresh token 一併清除
+      //（否則靜默續期會一直拿到舊 scope 的 token、永遠 403），下次「連結 Google
+      // 帳號」會重新跳同意畫面取得新 scope。上傳功能不受影響（舊 scope 已足夠）。
+      const token = await this.#auth.getToken(false).catch(() => null);
+      if (token) await this.#auth.invalidate(token).catch(() => {});
+      await resetDriveWebAuth().catch(() => {});
+      throw new AppError('DRIVE_AUTH_FAILED', 'insufficient scope — reconnect required');
+    }
+    if (!res.ok) throw new AppError('DRIVE_UPLOAD_FAILED', `list folders: HTTP ${res.status}`);
+    const data = (await res.json()) as { files?: DriveFolder[] };
+    return data.files ?? [];
+  }
+
+  /** 在「我的雲端硬碟」根目錄建立（或取得同名既有）資料夾 */
+  async createRootFolder(name: string): Promise<DriveFolder> {
+    const id = await this.#ensureFolder(name.trim(), 'root');
+    return { id, name: name.trim() };
+  }
+
   /** 大檔 resumable 上傳（斷點續傳 + 指數退避） */
   async uploadResumable(opts: {
     file: Blob;
@@ -112,13 +170,17 @@ export class DriveClient {
       const end = Math.min(offset + CHUNK_BYTES, file.size);
       let res: Response | null = null;
       try {
-        res = await fetch(session, {
-          method: 'PUT',
-          headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${file.size}` },
-          body: file.slice(offset, end),
-        });
+        res = await fetchWithTimeout(
+          session,
+          {
+            method: 'PUT',
+            headers: { 'Content-Range': `bytes ${offset}-${end - 1}/${file.size}` },
+            body: file.slice(offset, end),
+          },
+          CHUNK_TIMEOUT_MS,
+        );
       } catch {
-        res = null; // 網路錯誤 → 走退避 + 斷點查詢
+        res = null; // 網路錯誤／逾時 → 走退避 + 斷點查詢（不會重頭傳）
       }
 
       if (res?.status === 308) {
@@ -155,10 +217,11 @@ export class DriveClient {
   /** 向 session 查詢已接收的 byte 數（斷點續傳的關鍵） */
   async #queryOffset(session: string, total: number, fallback: number): Promise<number> {
     try {
-      const res = await fetch(session, {
-        method: 'PUT',
-        headers: { 'Content-Range': `bytes */${total}` },
-      });
+      const res = await fetchWithTimeout(
+        session,
+        { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` } },
+        API_TIMEOUT_MS,
+      );
       if (res.status === 308) return this.#nextOffset(res, fallback);
       if (res.ok) return total;
     } catch {

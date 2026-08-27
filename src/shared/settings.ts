@@ -54,21 +54,20 @@ export interface ArchiveSettings {
   /** 錄完自動以 OAuth 直傳 Google Drive */
   uploadToDrive: boolean;
   driveLinks: DriveLink[];
-  /** 目前選用的 Drive 連結（url） */
+  /** 目前選用的 Drive 連結（url）——1.5.0 起改用 driveFolderId，欄位保留以免舊資料遺失 */
   activeDriveLink: string | null;
+  /** 檔案儲存位置＝Google Drive 時選定的目的資料夾（空字串 = 未選，回退「下載/subfolder」路徑模式） */
+  driveFolderId: string;
+  driveFolderName: string;
   /** AI Desktop 串接（巢狀物件由 mergeWithDefaults 自動補齊；舊設定相容） */
   aiDesktop: AiDesktopSettings;
 }
 
-/** 介面主題 */
-export type ThemeId = 'dark' | 'capy' | 'light' | 'ocean' | 'forest' | 'sakura';
-
-/** 字體大小（std = 預設，同時也是最小） */
-export type FontScale = 'std' | 'lg' | 'xl';
+/** 介面主題：system = 跟隨作業系統的深淺色偏好 */
+export type ThemeId = 'system' | 'light' | 'dark';
 
 export interface UiSettings {
   theme: ThemeId;
-  fontScale: FontScale;
   /** 'auto' = 跟隨瀏覽器語言 */
   language: string;
 }
@@ -82,19 +81,51 @@ export interface AppSettings {
   ui: UiSettings;
 }
 
-/** 目前 schema 版本：2 = 錄影倒數預設改為關閉（v1→v2 遷移見 migrate） */
-export const SCHEMA_VERSION = 2;
+/** 畫質檔位。使用者只選這三個，解析度／FPS／影像位元率一併決定。 */
+export type QualityId = 'low' | 'medium' | 'high';
+
+/** 三段畫質預設（音訊位元率固定 192 kbps，不開放調整） */
+export const QUALITY_PRESETS: Record<
+  QualityId,
+  Pick<RecordingConfig, 'width' | 'height' | 'frameRate' | 'videoBitsPerSecond'>
+> = {
+  low: { width: 1280, height: 720, frameRate: 5, videoBitsPerSecond: 1_000_000 },
+  medium: { width: 1280, height: 720, frameRate: 15, videoBitsPerSecond: 2_000_000 },
+  high: { width: 1920, height: 1080, frameRate: 30, videoBitsPerSecond: 6_000_000 },
+};
+
+export const QUALITY_IDS = ['low', 'medium', 'high'] as const;
+
+/** 目前設定對應的檔位；遷移後必定命中，未命中（手動改過儲存值）回退 low */
+export function qualityOf(rec: RecordingConfig): QualityId {
+  return (
+    QUALITY_IDS.find((id) => {
+      const p = QUALITY_PRESETS[id];
+      return (
+        p.width === rec.width &&
+        p.height === rec.height &&
+        p.frameRate === rec.frameRate &&
+        p.videoBitsPerSecond === rec.videoBitsPerSecond
+      );
+    }) ?? 'low'
+  );
+}
+
+/** 固定音訊位元率（UI 不再提供選項） */
+export const AUDIO_BITRATE = 192_000;
+
+/** 目前 schema 版本：
+ *  2 = 錄影倒數預設改為關閉；3 = 主題精簡為 system/light/dark；
+ *  4 = 畫質改為三段預設、音訊位元率固定、倒數與「詢問儲存位置」移除（見 migrate） */
+export const SCHEMA_VERSION = 4;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   schemaVersion: SCHEMA_VERSION,
   recording: {
-    width: 1920,
-    height: 1080,
-    frameRate: 30,
+    ...QUALITY_PRESETS.low,
     format: 'auto',
     mimeType: '',
-    videoBitsPerSecond: 8_000_000,
-    audioBitsPerSecond: 192_000,
+    audioBitsPerSecond: AUDIO_BITRATE,
     timesliceMs: 2000,
     tabAudio: { enabled: true, gain: 1 },
     mic: {
@@ -104,8 +135,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
       processing: 'meeting',
     },
     destination: 'local',
-    askWhereToSave: false,
-    countdownSec: 0, // 1.2.0 起預設關閉（使用者回饋：多數情境不需要倒數）
+    askWhereToSave: false, // 1.6.0 起固定關閉（直接落 Downloads，不再詢問）
+    countdownSec: 0, // 1.6.0 起固定關閉（倒數功能已從 UI 移除）
   },
   meetingPrompt: {
     enabled: true,
@@ -121,13 +152,15 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   archive: {
     enabled: false,
-    subfolder: 'Capyture',
+    subfolder: 'BSOS Record',
     writeSidecar: false, // 預設不產生 .meta.json，需要 AI 分析的人再開
     openDriveAfterSave: false,
     driveAuthEnabled: false,
     uploadToDrive: false,
     driveLinks: [],
     activeDriveLink: null,
+    driveFolderId: '',
+    driveFolderName: '',
     aiDesktop: {
       enabled: false,
       baseUrl: '',
@@ -137,8 +170,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     },
   },
   ui: {
-    theme: 'dark',
-    fontScale: 'std',
+    theme: 'system',
     language: 'auto',
   },
 };
@@ -174,14 +206,58 @@ function migrate(s: AppSettings): AppSettings {
   if (s.schemaVersion < 2 && s.recording.countdownSec === 3) {
     s.recording.countdownSec = 0;
   }
+  if (s.schemaVersion < 3) {
+    // v3：六色主題 → system/light/dark。淺色系（light/capy/sakura）歸 light、
+    // 深色系（dark/ocean/forest）歸 dark；未知值回退 system（容錯）。
+    const legacy = s.ui.theme as string;
+    s.ui.theme =
+      legacy === 'light' || legacy === 'capy' || legacy === 'sakura' ? 'light'
+      : legacy === 'dark' || legacy === 'ocean' || legacy === 'forest' ? 'dark'
+      : legacy === 'system' ? 'system'
+      : 'system';
+  }
+  if (s.schemaVersion < 4) {
+    // v4：自由參數 → 三段畫質預設。就近對應（比影像位元率最接近的檔位），
+    // 原本選 8/12/16 Mbps 的落到 high、4 Mbps 落到 medium，不會無聲降到最低。
+    const nearest = QUALITY_IDS.reduce((best, id) =>
+      Math.abs(QUALITY_PRESETS[id].videoBitsPerSecond - s.recording.videoBitsPerSecond) <
+      Math.abs(QUALITY_PRESETS[best].videoBitsPerSecond - s.recording.videoBitsPerSecond)
+        ? id
+        : best,
+    );
+    Object.assign(s.recording, QUALITY_PRESETS[nearest]);
+    s.recording.audioBitsPerSecond = AUDIO_BITRATE;
+    s.recording.countdownSec = 0;
+    s.recording.askWhereToSave = false;
+  }
   s.schemaVersion = SCHEMA_VERSION;
   void chrome.storage.local.set({ [KEY]: s }).catch(() => {});
   return s;
 }
 
+/**
+ * 是否至少成功讀過一次 storage。
+ *
+ * 這是「不要弄丟使用者設定」的關鍵旗標：loadSettings 永不 throw，讀失敗時
+ * 回傳的是**預設值**而不是使用者的資料。popup 拿到那份預設值後，只要使用者
+ * 動了任何一個開關，saveSettings 就會把整包預設值寫回去——已連好的
+ * Client ID／Secret、AI Desktop 歸檔資料夾、儲存位置全部被蓋掉。
+ * 因此讀失敗時一律禁止寫入：寧可這次設定不生效，也不能刪掉既有設定。
+ *
+ * 注意判斷的是「讀取沒有拋錯」，不是「有讀到資料」——全新安裝讀到 undefined
+ * 也算成功，否則第一次使用就存不了設定。
+ */
+let storageReadOk = false;
+
+/** 給呼叫端判斷「現在的設定是真的，還是讀失敗後的預設值」 */
+export function settingsReadOk(): boolean {
+  return storageReadOk;
+}
+
 export async function loadSettings(): Promise<AppSettings> {
   try {
     let res = await chrome.storage.local.get(KEY);
+    storageReadOk = true;
     if (res[KEY] === undefined) {
       // 舊版存在 sync：搬移一次
       try {
@@ -201,12 +277,20 @@ export async function loadSettings(): Promise<AppSettings> {
   }
 }
 
-export async function saveSettings(settings: AppSettings): Promise<void> {
+/** @returns 是否真的寫入成功（false = 被守門擋下或寫入失敗，呼叫端可提示使用者） */
+export async function saveSettings(settings: AppSettings): Promise<boolean> {
+  if (!storageReadOk) {
+    // 手上這份極可能是讀失敗後的預設值，寫回去等於清空使用者的既有設定
+    log.error('saveSettings blocked — settings were never read successfully');
+    return false;
+  }
   try {
     // 容錯：超量連結直接截斷，避免寫入失敗
     settings.archive.driveLinks = settings.archive.driveLinks.slice(0, MAX_DRIVE_LINKS);
     await chrome.storage.local.set({ [KEY]: settings });
+    return true;
   } catch (e) {
     log.warn('saveSettings failed', e);
+    return false;
   }
 }

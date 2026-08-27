@@ -16,7 +16,13 @@ import type {
   SessionSnapshot,
   SessionState,
 } from '@/core/session/types';
-import { DRIVE_CLIENT_ID_SECRET, DriveAuth } from '@/core/auth/DriveAuth';
+import {
+  DRIVE_CLIENT_ID_SECRET,
+  DRIVE_CLIENT_SECRET_SECRET,
+  DriveAuth,
+  hasDriveRefreshToken,
+  resetDriveWebAuth,
+} from '@/core/auth/DriveAuth';
 import { fileExtensionFor } from '@/core/recording/codec';
 import { DriveClient } from '@/core/storage/drive/DriveClient';
 import { drainIngestQueue, enqueueIngest, pendingIngestCount } from '@/core/storage/ingestQueue';
@@ -26,9 +32,10 @@ import type { Exporter } from '@/core/storage/exporters/Exporter';
 import { LocalDownloadExporter } from '@/core/storage/exporters/LocalDownload';
 import { broadcast, handleMessages, send } from '@/messaging/bus';
 import type { ConnectionStatus, QueueStatus } from '@/messaging/protocol';
-import { AppError, serializeError, type SerializedError } from '@/shared/errors';
+import { AppError, serializeError, type ErrCode, type SerializedError } from '@/shared/errors';
 import { createLogger } from '@/shared/logger';
 import { setLocale, t } from '@/shared/i18n';
+import { addRecent } from '@/shared/recent';
 import { clearSecret, loadSecret, saveSecret } from '@/shared/secrets';
 import { loadSettings } from '@/shared/settings';
 
@@ -203,14 +210,17 @@ export default defineBackground(() => {
     void chrome.action.setBadgeBackgroundColor({ color: badge.color }).catch(() => {});
   }
 
-  /** C-5：需要人工介入才亮的黃色警示 badge——token 過期（且有啟用上傳）
-   *  或佇列有待補上傳。只在 idle 顯示，錄影中／錯誤的 badge 優先。 */
+  /** C-5：需要人工介入才亮的黃色警示 badge——token 過期（且有啟用上傳）、
+   *  佇列有待補上傳，或有尚未按「知道了」的訊息（例如靜音／分頁關閉自動停止）。
+   *  只在 idle 顯示，錄影中／錯誤的 badge 優先。 */
   async function applyAlertBadge(): Promise<void> {
     if (sm.state !== 'idle') return;
     try {
       const [{ archive }, pending] = await Promise.all([loadSettings(), pendingUploadCount()]);
       const uploadOn = archive.enabled && archive.uploadToDrive && archive.driveAuthEnabled;
-      const attention = pending > 0 || (uploadOn && connectionState.drive === 'expired');
+      // popup 關著時 badge 是唯一的視覺訊號：自動停止的通知不能只活在 popup 裡
+      const attention =
+        lastError !== null || pending > 0 || (uploadOn && connectionState.drive === 'expired');
       void chrome.action.setBadgeText({ text: attention ? '!' : '' }).catch(() => {});
       if (attention) void chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' }).catch(() => {});
     } catch {
@@ -263,9 +273,11 @@ export default defineBackground(() => {
     try {
       const { archive } = await loadSettings();
       const next: ConnectionStatus = { drive: 'off', aiDesktop: 'off', checkedAt: Date.now() };
-      // Drive：總開關有開才檢查；getToken(false) 靜默成敗 = ok / expired
+      // Drive：只要設定過 client ID（mode !== 'none'）就檢查——連線狀態要能在
+      // 「還沒把 Drive 選為儲存位置」時就正確顯示，否則設定頁的狀態燈永遠是灰的。
+      // getToken(false) 靜默成敗 = ok / expired
       const auth = new DriveAuth();
-      if (archive.driveAuthEnabled && (await auth.mode()) !== 'none') {
+      if ((await auth.mode()) !== 'none') {
         try {
           await auth.getToken(false);
           next.drive = 'ok';
@@ -461,10 +473,11 @@ export default defineBackground(() => {
     });
   }
 
-  async function stopSession(): Promise<void> {
+  /** @param autoStopReason 非 null＝不是使用者按的停止，會在 popup 留下說明橫幅 */
+  async function stopSession(autoStopReason: ErrCode | null = null): Promise<void> {
     sm.transition('stopping');
     try {
-      await send('offscreen', 'rec/stop', { reason: null }, 30_000);
+      await send('offscreen', 'rec/stop', { reason: autoStopReason }, 30_000);
       // 後續由 rec/finalized 接手
     } catch (e) {
       log.error('rec/stop failed', e);
@@ -495,7 +508,7 @@ export default defineBackground(() => {
     const { archive } = await loadSettings();
     let pathPrefix = '';
     if (archive.enabled) {
-      const folder = sanitizeSegment(archive.subfolder) || 'Capyture';
+      const folder = sanitizeSegment(archive.subfolder) || 'BSOS Record';
       const project = sanitizeSegment(meta?.project ?? '');
       pathPrefix = `${folder}/${project ? `${project}/` : ''}`;
     }
@@ -554,15 +567,18 @@ export default defineBackground(() => {
           pushUpdate();
           const drive = new DriveClient();
           // AI Desktop 模式：直傳「已連動 KB」的資料夾（設定頁選定，一次設定）。
-          // 否則維持原本的 Capyture/<project> 路徑行為。
+          // 否則維持原本的 BSOS Record/<project> 路徑行為。
           const ai = archive.aiDesktop;
           const aiActive = !!(ai?.enabled && ai.baseUrl && ai.folderId);
+          // 目的資料夾優先序：AI Desktop 連動資料夾 → 使用者選定的 Drive 資料夾
+          // → 傳統 BSOS Record/<project> 路徑（未選資料夾時的回退，行為與舊版一致）
           const folderId = aiActive
             ? ai.folderId
-            : await drive.ensureFolderPath([
-                sanitizeSegment(archive.subfolder) || 'Capyture',
+            : archive.driveFolderId ||
+              (await drive.ensureFolderPath([
+                sanitizeSegment(archive.subfolder) || 'BSOS Record',
                 sanitizeSegment(meta?.project ?? ''),
-              ]);
+              ]));
           const file = await getRecordingFile(payload.result.fileName);
           const uploaded = await drive.uploadResumable({
             file,
@@ -633,8 +649,8 @@ export default defineBackground(() => {
             await enqueueUpload({
               fileName: payload.result.fileName,
               mimeType: config?.mimeType || 'video/webm',
-              folderId: aiActive ? ai.folderId : null, // null = 補上傳時走 ensureFolderPath 路徑模式
-              subfolder: sanitizeSegment(archive.subfolder) || 'Capyture',
+              folderId: aiActive ? ai.folderId : archive.driveFolderId || null, // null = 補上傳時走 ensureFolderPath 路徑模式
+              subfolder: sanitizeSegment(archive.subfolder) || 'BSOS Record',
               project: sanitizeSegment(meta?.project ?? ''),
               aiActive,
               aiBaseUrl: ai?.baseUrl ?? '',
@@ -666,6 +682,23 @@ export default defineBackground(() => {
         }).catch((e) => log.warn('cleanup failed', e));
       }
       lastResult = { ...payload.result, driveLink, aiDesktop: aiMeta, uploadQueued };
+      // 「最近錄製」清單（popup 直接讀 storage）；寫失敗不影響存檔結果
+      {
+        const ai = archive.aiDesktop;
+        const aiActive = archive.enabled && !!ai?.enabled && !!ai.baseUrl && !!ai.folderId;
+        const driveActive = archive.enabled && archive.uploadToDrive && archive.driveAuthEnabled;
+        await addRecent({
+          fileName: payload.result.fileName,
+          dest: aiActive ? 'ai' : driveActive ? 'drive' : 'local',
+          folder:
+            aiActive ? ai.folderName || ai.kbName
+            : driveActive ? archive.driveFolderName || archive.subfolder || 'BSOS Record'
+            : archive.enabled ? sanitizeSegment(archive.subfolder) || 'BSOS Record'
+            : '',
+          link: driveLink,
+          at: Date.now(),
+        }).catch(() => {});
+      }
       if (payload.result.autoStopReason) {
         lastError = {
           code: payload.result.autoStopReason as SerializedError['code'],
@@ -737,7 +770,7 @@ export default defineBackground(() => {
         const stillMeeting = patterns.some((p) => changeInfo.url!.includes(p));
         if (wasMeeting && !stillMeeting) {
           log.info('meeting page left — auto-stopping recording', changeInfo.url);
-          await stopSession();
+          await stopSession('MEETING_ENDED');
         }
       } catch (e) {
         log.warn('meeting-end detection failed (recording continues)', e);
@@ -767,7 +800,8 @@ export default defineBackground(() => {
     'session/getState': () => snapshot(),
     'session/ackError': () => {
       lastError = null;
-      sm.tryTransition('idle');
+      // 已經在 idle 時 tryTransition 不會觸發 onChange，badge 得自己刷一次才會熄
+      if (!sm.tryTransition('idle')) void applyAlertBadge();
       pushUpdate();  // broadcast the cleared error so the popup banner closes
     },
     'rec/finalized': (payload) => onFinalized(payload),
@@ -808,16 +842,19 @@ export default defineBackground(() => {
       void drainUploads(interactive, 'popup');
     },
     'drive/status': async () => {
-      const { archive } = await loadSettings();
       const auth = new DriveAuth();
       const customId = await loadSecret(DRIVE_CLIENT_ID_SECRET);
       const base = {
         hasCustomId: customId != null,
         customTail: customId ? customId.slice(0, 6) : null, // 只回前 6 碼，足以辨識、不足以外洩
+        hasCustomSecret: (await loadSecret(DRIVE_CLIENT_SECRET_SECRET)) != null,
+        hasRefreshToken: await hasDriveRefreshToken(),
       };
       const mode = await auth.mode();
-      // 總開關關閉 = 未設定：UI 直接隱藏相關功能
-      if (!archive.driveAuthEnabled || mode === 'none') {
+      // configured 只看「有沒有可用的 client ID」，**不看** archive.driveAuthEnabled：
+      // 那是「是否把 Drive 當儲存位置」的旗標，而儲存位置又要等連線成功才能選——
+      // 拿它當連線狀態的前置條件會鎖死整條首次設定流程（永遠連不上）。
+      if (mode === 'none') {
         return { configured: false, connected: false, email: null, ...base };
       }
       try {
@@ -830,11 +867,31 @@ export default defineBackground(() => {
     'drive/setClientId': async ({ clientId }) => {
       if (clientId === null || clientId.trim() === '') {
         await clearSecret(DRIVE_CLIENT_ID_SECRET);
+        // client ID 移除後 secret 已無意義，一併清除
+        await clearSecret(DRIVE_CLIENT_SECRET_SECRET);
       } else {
         await saveSecret(DRIVE_CLIENT_ID_SECRET, clientId.trim());
       }
-      // 換 ID 後舊 token 必然失效：清除快取
-      await chrome.storage.session.remove('drive-webauth-token').catch(() => {});
+      // 換 ID 後舊 token / refresh token 必然失效：一併清除
+      await resetDriveWebAuth();
+    },
+    'drive/setClientSecret': async ({ clientSecret }) => {
+      if (clientSecret === null || clientSecret.trim() === '') {
+        await clearSecret(DRIVE_CLIENT_SECRET_SECRET);
+      } else {
+        await saveSecret(DRIVE_CLIENT_SECRET_SECRET, clientSecret.trim());
+      }
+      // 切換授權流程（implicit ↔ code flow）：舊 token / refresh token 全部作廢
+      await resetDriveWebAuth();
+    },
+    // 檔案儲存位置＝Google Drive 的資料夾下拉清單（完整 drive scope）
+    'drive/listFolders': async () => {
+      const drive = new DriveClient();
+      return { folders: await drive.listFolders() };
+    },
+    'drive/createFolder': async ({ name }) => {
+      const drive = new DriveClient();
+      return drive.createRootFolder(name);
     },
     'aidesktop/folders': async ({ baseUrl }) => {
       // 一次性設定流程：health 驗證網址 → 互動式取 token → 拉已連動資料夾。
@@ -941,21 +998,8 @@ export default defineBackground(() => {
 
   void recoverFromSnapshot();
 
-  // 主題圖示：水豚主題用可愛版（setIcon 不跨瀏覽器重啟，啟動時補套用）
-  void loadSettings()
-    .then(({ ui }) => {
-      if (ui.theme === 'capy') {
-        return chrome.action.setIcon({
-          path: {
-            16: '/icon/capy-16.png',
-            32: '/icon/capy-32.png',
-            48: '/icon/capy-48.png',
-            128: '/icon/capy-128.png',
-          },
-        });
-      }
-    })
-    .catch(() => {});
+  // 工具列圖示固定使用新版品牌圖示（/icon/*.png）；
+  // v3 起主題只影響 popup 深淺色，不再切換工具列圖示。
 
   // --- AI Desktop ingest retry: re-deliver any failed callbacks so a recording
   //     that reached Drive always ends up with its calendar event. Triggered on

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { MIC_PROCESSING_OPTIONS, micProcessingConstraints } from '@/core/audio/micProcessing';
+  import { micProcessingConstraints } from '@/core/audio/micProcessing';
   import { isFormatSupported, pickMimeType } from '@/core/recording/codec';
   import type {
     MeetingMeta,
@@ -16,7 +16,8 @@
     type LevelsMessage,
     type QueueStatus,
   } from '@/messaging/protocol';
-  import type { ErrCode } from '@/shared/errors';
+  import { isAutoStopCode, type ErrCode } from '@/shared/errors';
+  import { SILENCE_GRACE_MIN, SILENCE_TIMEOUT_MIN } from '@/shared/silence';
   import {
     LOCALE_OPTIONS,
     errorMessage as errorMessageBase,
@@ -25,15 +26,20 @@
     type DictKey,
   } from '@/shared/i18n';
   import { createLogger } from '@/shared/logger';
+  import { MAX_RECENT, listRecent, type RecentRecording } from '@/shared/recent';
   import { ensureHostPermission, normalizeBaseUrl, type LinkedFolder } from '@/core/storage/aiDesktop';
   import {
     DEFAULT_SETTINGS,
-    MAX_DRIVE_LINKS,
+    QUALITY_IDS,
+    QUALITY_PRESETS,
     loadSettings,
+    qualityOf,
     saveSettings,
+    settingsReadOk,
     type AppSettings,
+    type QualityId,
+    type ThemeId,
   } from '@/shared/settings';
-  import VolumeMeter from './components/VolumeMeter.svelte';
 
   const log = createLogger('popup');
 
@@ -45,8 +51,19 @@
   };
   const errorMessage = (code: ErrCode): string => {
     void localeRev;
-    return errorMessageBase(code);
+    // 靜音逾時的分鐘數一律帶上：沒有 {0} 佔位符的訊息會忽略它，
+    // 所以不需要為單一錯誤碼在這裡分支，數字也永遠跟常數一致。
+    return errorMessageBase(code, SILENCE_TIMEOUT_MIN);
   };
+
+  /** 下拉選單的一個選項（自繪選單，非原生 <select>：要顯示「已連線／未連線」副標） */
+  interface DdOption {
+    value: string;
+    label: string;
+    /** 顯示在名稱後的灰字（例如「（未連線）」） */
+    hint?: string;
+    disabled?: boolean;
+  }
 
   // ---------- state ----------
   let snapshot = $state<SessionSnapshot | null>(null);
@@ -65,20 +82,21 @@
   let uiError = $state<string | null>(null);
   let patternsText = $state('');
   let metaMeetingId = $state('');
-  let metaProject = $state('');
+  /** 檔名（無 UI，沿用分頁標題；保留欄位以免存檔命名行為改變） */
   let fileBase = $state('');
-  let newLinkName = $state('');
-  let newLinkUrl = $state('');
-  let linkHint = $state<string | null>(null);
   let driveStatus = $state<{
     configured: boolean;
     connected: boolean;
     email: string | null;
     hasCustomId: boolean;
     customTail: string | null;
+    hasCustomSecret: boolean;
+    hasRefreshToken: boolean;
   } | null>(null);
   /** 使用者輸入的 client ID（password 欄位；存檔即清空、永不回顯） */
   let clientIdInput = $state('');
+  /** 選填 client secret（同 ID：存檔即清空、永不回顯）；有 secret → refresh token 長效授權 */
+  let clientSecretInput = $state('');
   let noAudioConfirmed = $state(false);
   /** 主畫面 / 設定頁 */
   let view = $state<'main' | 'settings'>('main');
@@ -86,49 +104,106 @@
   let connStatus = $state<ConnectionStatus | null>(null);
   /** C-3 補送佇列水位（「⏳ N 部錄影待補上傳」顯示用） */
   let queueInfo = $state<QueueStatus | null>(null);
-  /** 設定頁「會議歸檔」區塊展開狀態（點目的地摘要時自動展開） */
-  let archiveOpen = $state(false);
-  // ---- C-2 首次設定精靈（輕量版）：只在未設定歸檔時出現，可整個跳過 ----
-  let wizardOpen = $state(false);
-  let wizardStep = $state<1 | 2 | 3>(1);
-  let wizardDest = $state<'drive' | 'ai' | null>(null);
-  /** 精靈內的原地錯誤訊息（沿用 aiError 模式；不佔頂部橫幅） */
-  let wizError = $state<string | null>(null);
 
-  /** 主題色票（swatch 預覽用；實際樣式由 data-theme CSS 變數提供） */
-  const THEMES = [
-    { id: 'dark', nameKey: 'thDark', bg: '#18181c', accent: '#e53935' },
-    { id: 'capy', nameKey: 'thCapy', bg: '#f6ecdd', accent: '#e8826b' },
-    { id: 'light', nameKey: 'thLight', bg: '#f4f4f6', accent: '#e53935' },
-    { id: 'ocean', nameKey: 'thOcean', bg: '#101723', accent: '#4aa3df' },
-    { id: 'forest', nameKey: 'thForest', bg: '#121a14', accent: '#6cae7d' },
-    { id: 'sakura', nameKey: 'thSakura', bg: '#faf2f4', accent: '#e0507a' },
-  ] as const;
+  // ---- UI 狀態（設計稿 Capyture Popup） ----
+  /** 設定頁手風琴：一次只開一個區塊（預設全收合） */
+  let openSection = $state<'conn' | 'prompt' | 'rec' | ''>('');
+  /** 連線設定分頁（Google Drive / AI Desktop） */
+  let connTab = $state<'drive' | 'ai'>('drive');
+  /** 目前展開的自繪下拉選單 id（同時只開一個） */
+  let openMenu = $state('');
+  /** 「最近錄製」展開狀態與清單 */
+  let recentOpen = $state(false);
+  let recent = $state<RecentRecording[]>([]);
+  /** 存檔完成 toast（2.4 秒後自動消失，不留常駐提示） */
+  let toast = $state('');
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 主畫面「重新連線」圖示按鈕的轉圈狀態 */
+  let relinking = $state(false);
+  /** 本次 popup 生命週期內已驗證過 AI Desktop 網址（連線成功） */
+  let aiVerified = $state(false);
+  /** 跟隨系統的深淺色偏好（system 主題用；監聽變更即時切換） */
+  let systemDark = $state(
+    typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)').matches : false,
+  );
 
-  /** 字體大小 → 整體縮放（std 為預設最小） */
-  const FONT_ZOOM: Record<string, number> = { std: 1, lg: 1.15, xl: 1.3 };
+  /** 實際套用的主題（system → 依 OS 偏好解析為 light/dark） */
+  const effectiveTheme = $derived<'light' | 'dark'>(
+    settings.ui.theme === 'system' ? (systemDark ? 'dark' : 'light') : settings.ui.theme,
+  );
 
-  /** 工具列圖示跟著主題切換（水豚主題用可愛版） */
-  function applyActionIcon(theme: string): void {
-    const prefix = theme === 'capy' ? 'capy-' : '';
-    void chrome.action
-      .setIcon({
-        path: {
-          16: `/icon/${prefix}16.png`,
-          32: `/icon/${prefix}32.png`,
-          48: `/icon/${prefix}48.png`,
-          128: `/icon/${prefix}128.png`,
-        },
-      })
-      .catch(() => {});
+  function toggleSection(key: typeof openSection): void {
+    openSection = openSection === key ? '' : key;
+    openMenu = '';
+  }
+
+  function toggleMenu(id: string): void {
+    openMenu = openMenu === id ? '' : id;
+  }
+
+  /**
+   * 自繪下拉的鍵盤操作。原生 `<select>` 免費提供這些行為，改成自繪選單
+   * （為了顯示「已連線／未連線」副標）之後必須自己補回來，否則只用鍵盤
+   * 的使用者完全選不到任何設定。事件掛在容器上、用 DOM 查詢取項目，
+   * 這樣同一份 snippet 可以重複用在所有下拉而不需要各自持有 ref。
+   */
+  function onDropdownKey(e: KeyboardEvent, id: string): void {
+    const root = e.currentTarget as HTMLElement;
+    const items = Array.from(root.querySelectorAll<HTMLButtonElement>('.dd-item:not([disabled])'));
+    const focus = (i: number): void => {
+      const el = items[Math.max(0, Math.min(items.length - 1, i))];
+      el?.focus();
+    };
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+
+    switch (e.key) {
+      case 'Escape':
+        if (openMenu !== id) return;
+        openMenu = '';
+        root.querySelector<HTMLButtonElement>('.dd-btn')?.focus();
+        break;
+      case 'ArrowDown':
+      case 'ArrowUp': {
+        if (openMenu !== id) {
+          openMenu = id;
+          // 選單此刻才會被建立：等 Svelte flush 完再把焦點放到第一項
+          queueMicrotask(() =>
+            root.querySelector<HTMLButtonElement>('.dd-item:not([disabled])')?.focus(),
+          );
+          break;
+        }
+        focus(index < 0 ? 0 : index + (e.key === 'ArrowDown' ? 1 : -1));
+        break;
+      }
+      case 'Home':
+        if (openMenu !== id) return;
+        focus(0);
+        break;
+      case 'End':
+        if (openMenu !== id) return;
+        focus(items.length - 1);
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  /** 切換連線分頁：兩個分頁共用「新增資料夾」輸入與錯誤列，切過去要是乾淨的 */
+  function switchConnTab(tab: 'drive' | 'ai'): void {
+    connTab = tab;
+    openMenu = '';
+    newFolderName = '';
+    folderListError = null;
+    aiError = null;
   }
 
   function openSettings(): void {
     view = 'settings';
-    // 進設定頁時刷新 Drive OAuth 狀態（未設定 client_id 時整個區塊隱藏）
-    void send('background', 'drive/status', undefined)
-      .then((st) => (driveStatus = st))
-      .catch(() => (driveStatus = null));
+    openMenu = '';
+    // 進設定頁時刷新 Drive OAuth 狀態
+    void refreshDriveStatus();
   }
 
   let port: chrome.runtime.Port | null = null;
@@ -149,6 +224,13 @@
   ];
   let formatSupport = $state<Record<string, boolean>>({});
 
+  /** 畫質檔位 → 顯示字串（解析度／FPS／位元率一併由預設決定） */
+  const QUALITY_LABEL: Record<QualityId, DictKey> = {
+    low: 'qualityLow',
+    medium: 'qualityMedium',
+    high: 'qualityHigh',
+  };
+
   // ---------- lifecycle ----------
   onMount(() => {
     handleMessages('popup', {
@@ -161,6 +243,17 @@
         queueInfo = queue;
       },
     });
+
+    // 跟隨系統主題：偏好變更即時反映（addEventListener 舊版容錯用 addListener）
+    const mq = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+    const onMq = (e: MediaQueryListEvent): void => {
+      systemDark = e.matches;
+    };
+    try {
+      mq?.addEventListener('change', onMq);
+    } catch {
+      /* 老舊環境無 addEventListener：忽略（開啟 popup 時仍會讀一次） */
+    }
 
     const support: Record<string, boolean> = {};
     for (const opt of FORMAT_OPTIONS) {
@@ -175,39 +268,54 @@
     void (async () => {
       try {
         settings = await loadSettings();
+        // 讀不到 = 手上是預設值。這時寫入會清掉既有設定，settings.ts 已擋下寫入，
+        // 這裡把「改了不會生效」明說出來，免得使用者以為設定存好了。
+        if (!settingsReadOk()) uiError = t('settingsReadFailed');
         setLocale(settings.ui.language);
         localeRev++;
         patternsText = settings.meetingPrompt.patterns.join('\n');
+        // AI Desktop 網址持久化：填過就預填，不必重新輸入
+        aiUrlInput = settings.archive.aiDesktop.baseUrl;
         snapshot = await send('background', 'session/getState', undefined);
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (tab?.id != null) {
           activeTab = { id: tab.id, title: tab.title ?? '', url: tab.url ?? '' };
           metaMeetingId = extractMeetingId(tab.url);
           fileBase = (tab.title ?? '').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 60);
-          if (tab.url?.includes('drive.google.com') && tab.title) {
-            newLinkName = tab.title.replace(/\s*-\s*Google\s*(Drive|雲端硬碟|云端硬盘|ドライブ)\s*$/i, '').trim();
-          }
         }
         orphans = await send('background', 'orphan/list', undefined);
         await refreshMicDevices();
-        if (settings.archive.enabled) {
-          driveStatus = await send('background', 'drive/status', undefined).catch(() => null);
-        }
+        // 主畫面「儲存位置」的連線標示需要 Drive 狀態：一律讀一次（毫秒級快取）
+        driveStatus = await send('background', 'drive/status', undefined).catch(() => null);
         // C-4/C-3：讀取狀態快取與佇列水位（毫秒級、只讀不檢查），並觸發
         // 一次補上傳——popup 開啟即使用者手勢，interactive 可跳授權
         connStatus = await send('background', 'status/get', undefined).catch(() => null);
         queueInfo = await send('background', 'queue/status', undefined).catch(() => null);
         void send('background', 'queue/drain', { interactive: true }).catch(() => {});
+        recent = await listRecent();
       } catch (e) {
         log.warn('init failed', e);
         uiError = toMessage(e);
+      } finally {
+        // toast 只對「本次開啟後新完成的錄影」響；開 popup 時看到的舊結果不再彈
+        lastSavedKey = savedKeyOf(snapshot);
+        toastArmed = true;
       }
     })();
+
+    return () => {
+      try {
+        mq?.removeEventListener('change', onMq);
+      } catch {
+        /* ignore */
+      }
+    };
   });
 
   onDestroy(() => {
     disconnectPort();
     stopMicPreview();
+    if (toastTimer) clearTimeout(toastTimer);
   });
 
   // 錄製中或分頁預覽中連上音量 Port；其餘狀態自動斷線
@@ -216,20 +324,46 @@
     else disconnectPort();
   });
 
-  // idle 時的分頁音量預覽：開 popup 即顯示綠色音量條（純取樣＋回放，不寫檔）
+  // idle 時的分頁音量預覽：開 popup 即顯示音量（純取樣＋回放，不寫檔）。
+  // 設定頁看不到音量 → 進設定頁即釋放擷取，省 CPU；返回主畫面自動重啟
   $effect(() => {
-    const want = canEditConfig && settings.recording.tabAudio.enabled && !!activeTab;
+    const want = view === 'main' && canEditConfig && settings.recording.tabAudio.enabled && !!activeTab;
     if (want) void startTabPreview();
     else void stopTabPreview();
   });
 
-  // 待機時的麥克風即時音量預覽：popup 開著才跑，關閉/開錄即釋放（幾乎零成本）
+  // 待機時的麥克風即時音量預覽：主畫面開著才跑，進設定頁/關閉/開錄即釋放（幾乎零成本）
   $effect(() => {
-    const wantPreview = canEditConfig && settings.recording.mic.enabled && micGranted;
+    const wantPreview = view === 'main' && canEditConfig && settings.recording.mic.enabled && micGranted;
     const deviceId = settings.recording.mic.deviceId;
     const processing = settings.recording.mic.processing;
     if (wantPreview) void startMicPreview(deviceId, processing);
     else stopMicPreview();
+  });
+
+  // ---- 存檔完成 toast（取代常駐灰底提示；2.4 秒後消失） ----
+  let toastArmed = false;
+  let lastSavedKey = '';
+
+  function savedKeyOf(s: SessionSnapshot | null): string {
+    const r = s?.lastResult;
+    return r ? `${r.fileName}|${r.sizeBytes}` : '';
+  }
+
+  function showToast(msg: string): void {
+    toast = msg;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = ''), 2400);
+  }
+
+  $effect(() => {
+    const key = savedKeyOf(snapshot);
+    if (!toastArmed || key === lastSavedKey) return;
+    lastSavedKey = key;
+    if (key) {
+      showToast(t('savedToast'));
+      void listRecent().then((r) => (recent = r));
+    }
   });
 
   function connectPort(): void {
@@ -420,63 +554,115 @@
     }
   }
 
-  // ---------- Drive 連結管理 ----------
-  function classifyDriveUrl(url: string): { level: 'ok' | 'warn' | 'bad'; msgKey: DictKey } {
-    if (!/^https?:\/\/\S+$/i.test(url)) return { level: 'bad', msgKey: 'linkInvalid' };
-    if (/drive\.google\.com\/(?:drive\/(?:u\/\d+\/)?(?:folders|shared-drives)\/|folder\/d\/)[\w-]{10,}/i.test(url)) {
-      return { level: 'ok', msgKey: 'linkOkFolder' };
-    }
-    if (/drive\.google\.com\/file\/|docs\.google\.com\//i.test(url)) return { level: 'warn', msgKey: 'linkFileWarn' };
-    if (/drive\.google\.com/i.test(url)) return { level: 'warn', msgKey: 'linkUnsure' };
-    return { level: 'warn', msgKey: 'linkNotDrive' };
+  /** 「最近錄製」點擊：雲端錄影開 Drive 連結，本機錄影開下載資料夾 */
+  function openRecent(r: RecentRecording): void {
+    if (r.link) void chrome.tabs.create({ url: r.link }).catch(() => {});
+    else
+      try {
+        chrome.downloads.showDefaultFolder();
+      } catch {
+        /* ignore */
+      }
   }
 
-  const newLinkStatus = $derived(newLinkUrl.trim() ? classifyDriveUrl(newLinkUrl.trim()) : null);
+  function recentMeta(r: RecentRecording): string {
+    const dest =
+      r.dest === 'ai' ? t('destSegAi') : r.dest === 'drive' ? t('destSegDrive') : t('destSegLocal');
+    return r.folder ? `${dest} / ${r.folder}` : dest;
+  }
 
-  function defaultLinkName(url: string): string {
-    const id = url.match(/(?:folders\/|folder\/d\/)([\w-]{6,})/i)?.[1];
-    if (id) return t('defaultLinkFolder', id.slice(0, 6));
+  // ---------- 歸檔資料夾清單 ----------
+  // Drive：完整 drive scope，列出使用者「我的雲端硬碟」根目錄的資料夾；
+  // AI Desktop：只列「由本擴充功能建立」的資料夾（後端範圍隔離，行為不變）。
+  let driveFolders = $state<{ id: string; name: string }[] | null>(null);
+  let aiLinkedFolders = $state<LinkedFolder[] | null>(null);
+  let folderListLoading = $state(false);
+  let folderListError = $state<string | null>(null);
+  let newFolderName = $state('');
+  let creatingFolder = $state(false);
+
+  async function loadDriveFolders(): Promise<void> {
+    if (folderListLoading) return;
+    folderListLoading = true;
+    folderListError = null;
     try {
-      return new URL(url).hostname;
-    } catch {
-      return t('defaultLinkN', settings.archive.driveLinks.length + 1);
+      const res = await send('background', 'drive/listFolders', undefined, 60_000);
+      driveFolders = res.folders;
+    } catch (e) {
+      driveFolders = [];
+      folderListError = toMessage(e);
+    } finally {
+      folderListLoading = false;
     }
   }
 
-  function verifyLink(url: string): void {
-    void chrome.tabs.create({ url }).catch(() => {});
+  async function loadAiLinkedFolders(): Promise<void> {
+    if (folderListLoading) return;
+    const base = settings.archive.aiDesktop.baseUrl;
+    if (!base) return;
+    folderListLoading = true;
+    folderListError = null;
+    try {
+      const res = await send('background', 'aidesktop/folders', { baseUrl: base }, 120_000);
+      aiLinkedFolders = res.folders;
+    } catch (e) {
+      aiLinkedFolders = [];
+      folderListError = aiErrMessage(e);
+    } finally {
+      folderListLoading = false;
+    }
   }
 
-  function addLink(): void {
-    linkHint = null;
-    const url = newLinkUrl.trim();
-    const status = classifyDriveUrl(url);
-    if (status.level === 'bad') {
-      linkHint = t(status.msgKey);
-      return;
-    }
-    if (settings.archive.driveLinks.some((l) => l.url === url)) {
-      linkHint = t('linkDup');
-      return;
-    }
-    if (settings.archive.driveLinks.length >= MAX_DRIVE_LINKS) {
-      linkHint = t('linkMax', MAX_DRIVE_LINKS);
-      return;
-    }
-    const name = newLinkName.trim() || defaultLinkName(url);
-    settings.archive.driveLinks.unshift({ name, url, addedAt: Date.now() });
-    if (!settings.archive.activeDriveLink) settings.archive.activeDriveLink = url;
-    newLinkName = '';
-    newLinkUrl = '';
+  // 連線設定展開時才載入對應分頁的資料夾清單（快取於 popup 生命週期）
+  $effect(() => {
+    if (view !== 'settings' || openSection !== 'conn') return;
+    if (connTab === 'drive' && driveConnected && driveFolders === null) void loadDriveFolders();
+    if (connTab === 'ai' && aiLinked && aiLinkedFolders === null) void loadAiLinkedFolders();
+  });
+
+  function onPickDriveFolder(id: string): void {
+    const f = driveFolders?.find((x) => x.id === id);
+    settings.archive.driveFolderId = id;
+    settings.archive.driveFolderName = f?.name ?? settings.archive.driveFolderName;
     scheduleSave();
   }
 
-  function removeLink(url: string): void {
-    settings.archive.driveLinks = settings.archive.driveLinks.filter((l) => l.url !== url);
-    if (settings.archive.activeDriveLink === url) {
-      settings.archive.activeDriveLink = settings.archive.driveLinks[0]?.url ?? null;
+  function onPickAiFolder(folderId: string): void {
+    const f = aiLinkedFolders?.find((x) => x.folder_id === folderId);
+    if (f) selectAiFolder(f);
+  }
+
+  /** 「建立」：Drive → 在使用者 Drive 根目錄建立；AI Desktop → 後端建立 Drive 資料夾＋KB */
+  async function createFolder(): Promise<void> {
+    const name = newFolderName.trim();
+    if (!name || creatingFolder) return;
+    creatingFolder = true;
+    folderListError = null;
+    try {
+      if (connTab === 'ai') {
+        const folder = await send(
+          'background',
+          'aidesktop/createFolder',
+          { baseUrl: settings.archive.aiDesktop.baseUrl, name },
+          120_000,
+        );
+        aiLinkedFolders = [...(aiLinkedFolders ?? []), folder];
+        selectAiFolder(folder);
+      } else {
+        const folder = await send('background', 'drive/createFolder', { name }, 60_000);
+        if (!driveFolders?.some((f) => f.id === folder.id)) {
+          driveFolders = [...(driveFolders ?? []), folder].sort((a, b) => a.name.localeCompare(b.name));
+        }
+        settings.archive.driveFolderId = folder.id;
+        settings.archive.driveFolderName = folder.name;
+        scheduleSave();
+      }
+      newFolderName = '';
+    } catch (e) {
+      folderListError = connTab === 'ai' ? aiErrMessage(e) : toMessage(e);
+    } finally {
+      creatingFolder = false;
     }
-    scheduleSave();
   }
 
   // ---------- Drive OAuth ----------
@@ -498,21 +684,10 @@
   let aiUrlInput = $state('');
   let aiBusy = $state(false);
   let aiError = $state<string | null>(null);
-  let aiFolders = $state<LinkedFolder[] | null>(null);
-
-  function onAiDesktopToggle(): void {
-    aiError = null;
-    aiFolders = null;
-    if (settings.archive.aiDesktop.enabled && settings.archive.aiDesktop.baseUrl && !aiUrlInput) {
-      aiUrlInput = settings.archive.aiDesktop.baseUrl;
-    }
-    scheduleSave();
-  }
 
   async function connectAiDesktop(): Promise<void> {
     if (aiBusy) return;
     aiError = null;
-    aiFolders = null;
     const base = normalizeBaseUrl(aiUrlInput);
     if (!base) {
       aiError = t('aiDesktopBadUrl');
@@ -532,8 +707,9 @@
       }
       const res = await send('background', 'aidesktop/folders', { baseUrl: base }, 120_000);
       settings.archive.aiDesktop.baseUrl = base;
-      aiFolders = res.folders; // 可為空：UI 會引導直接建立新資料夾
-      scheduleSave();
+      aiLinkedFolders = res.folders; // 可為空：UI 會引導直接建立新資料夾
+      aiVerified = true;
+      await saveSettings($state.snapshot(settings));
     } catch (e) {
       aiError = aiErrMessage(e);
     } finally {
@@ -541,46 +717,27 @@
     }
   }
 
-  let aiNewFolderName = $state('');
-  let aiCreating = $state(false);
-
-  async function createAiFolder(): Promise<void> {
-    const name = aiNewFolderName.trim();
-    if (!name || aiCreating) return;
+  /** 中斷 AI Desktop：清掉網址與歸檔資料夾；目的地是 AI 時退回本機（不留半殘狀態）。
+   *  archiveDest 是 derived——必須在改動 settings **之前**取值，改完再讀已經是新結果。 */
+  async function disconnectAiDesktop(): Promise<void> {
+    const wasAiDest = archiveDest === 'ai';
+    aiUrlInput = '';
     aiError = null;
-    aiCreating = true;
-    try {
-      const folder = await send(
-        'background',
-        'aidesktop/createFolder',
-        { baseUrl: settings.archive.aiDesktop.baseUrl, name },
-        120_000,
-      );
-      aiNewFolderName = '';
-      selectAiFolder(folder); // 建立成功直接選用，零多餘步驟
-    } catch (e) {
-      aiError = aiErrMessage(e);
-    } finally {
-      aiCreating = false;
-    }
+    aiVerified = false;
+    aiLinkedFolders = null;
+    settings.archive.aiDesktop = { enabled: false, baseUrl: '', folderId: '', folderName: '', kbName: '' };
+    if (wasAiDest) await applyArchiveDest('local');
+    else await saveSettings($state.snapshot(settings));
   }
 
   function selectAiFolder(f: LinkedFolder): void {
     settings.archive.aiDesktop = {
-      enabled: true,
+      enabled: settings.archive.aiDesktop.enabled,
       baseUrl: settings.archive.aiDesktop.baseUrl,
       folderId: f.folder_id,
       folderName: f.folder_name,
       kbName: f.kb_name,
     };
-    aiFolders = null;
-    scheduleSave();
-  }
-
-  function changeAiFolder(): void {
-    aiUrlInput = settings.archive.aiDesktop.baseUrl;
-    settings.archive.aiDesktop = { ...settings.archive.aiDesktop, folderId: '', folderName: '', kbName: '' };
-    aiFolders = null;
     scheduleSave();
   }
 
@@ -601,31 +758,14 @@
     }
   }
 
-  function onDriveUploadToggle(): void {
-    scheduleSave();
-    if (settings.archive.uploadToDrive && driveStatus?.configured && !driveStatus.connected) {
-      void connectDrive();
-    }
-  }
-
-  /** 總開關切換：立即落盤再刷新狀態（status 讀的是 storage） */
-  async function onDriveAuthToggle(): Promise<void> {
-    await saveSettings($state.snapshot(settings));
-    await refreshDriveStatus();
-  }
-
-  async function saveClientId(): Promise<void> {
-    const value = clientIdInput.trim();
-    if (!value) return;
-    busy = true;
+  /** 主畫面「重新連線」圖示：沒設 client secret 時 token 常過期，一鍵重連省得跑設定頁 */
+  async function relinkDrive(): Promise<void> {
+    if (relinking) return;
+    relinking = true;
     try {
-      await send('background', 'drive/setClientId', { clientId: value });
-      clientIdInput = ''; // 立即清空輸入框，不留明文
-      await refreshDriveStatus();
-    } catch (e) {
-      uiError = toMessage(e);
+      await connectDrive();
     } finally {
-      busy = false;
+      relinking = false;
     }
   }
 
@@ -634,11 +774,73 @@
     try {
       await send('background', 'drive/setClientId', { clientId: null });
       await refreshDriveStatus();
+      driveFolders = null;
+      // Drive 斷線後雲端目的地不再可用：退回本機，避免錄完才發現傳不上去
+      if (archiveDest !== 'local') await applyArchiveDest('local');
     } catch (e) {
       uiError = toMessage(e);
     } finally {
       busy = false;
     }
+  }
+
+  async function clearClientSecret(): Promise<void> {
+    busy = true;
+    try {
+      await send('background', 'drive/setClientSecret', { clientSecret: null });
+      await refreshDriveStatus();
+    } catch (e) {
+      uiError = toMessage(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Client ID 列的「連線」：有輸入就先存（加密路徑）再互動授權；沿用內建 client 時直接授權 */
+  async function saveClientIdAndConnect(): Promise<void> {
+    if (busy) return;
+    // 「連結 Google 帳號」本身就代表要啟用 Drive 連線：先落盤這個旗標，
+    // background 的連線狀態／補上傳判斷才會把這個帳號算進去。
+    if (!settings.archive.driveAuthEnabled) {
+      settings.archive.driveAuthEnabled = true;
+      await saveSettings($state.snapshot(settings));
+    }
+    const value = clientIdInput.trim();
+    if (value) {
+      busy = true;
+      try {
+        await send('background', 'drive/setClientId', { clientId: value });
+        clientIdInput = '';
+        await refreshDriveStatus();
+      } catch (e) {
+        uiError = toMessage(e);
+        busy = false;
+        return;
+      }
+      busy = false;
+    } else if (!driveStatus?.configured && !driveStatus?.hasCustomId) {
+      return; // 沒 client ID 也沒內建設定：按了也沒用
+    }
+    await connectDrive();
+    driveFolders = null; // 換帳號/換專案：資料夾清單重新載入
+  }
+
+  /** Client Secret 列的「授權」：存 secret 後必須再互動授權一次才能拿到 refresh token */
+  async function saveClientSecretAndAuthorize(): Promise<void> {
+    const value = clientSecretInput.trim();
+    if (!value || busy) return;
+    busy = true;
+    try {
+      await send('background', 'drive/setClientSecret', { clientSecret: value });
+      clientSecretInput = ''; // 與 client ID 相同：存檔即清空，不留明文
+      await refreshDriveStatus();
+    } catch (e) {
+      uiError = toMessage(e);
+      busy = false;
+      return;
+    }
+    busy = false;
+    await connectDrive();
   }
 
   // ---------- actions ----------
@@ -661,7 +863,7 @@
       const { mimeType } = pickMimeType(settings.recording.format);
       // tags 留空：標籤交由 AI Desktop 在分析時補上（sidecar schema 不變）
       const meta: MeetingMeta | null = settings.archive.enabled
-        ? { meetingId: metaMeetingId.trim(), project: metaProject.trim(), tags: [] }
+        ? { meetingId: metaMeetingId.trim(), project: '', tags: [] }
         : null;
       // 同一分頁不能同時有兩個擷取：先等預覽完全釋放，再取正式擷取的 streamId
       await stopTabPreview();
@@ -684,7 +886,7 @@
     }
   }
 
-  async function act(action: 'session/stop' | 'session/pause' | 'session/resume' | 'session/cancelCountdown'): Promise<void> {
+  async function act(action: 'session/stop' | 'session/pause' | 'session/resume'): Promise<void> {
     if (busy) return;
     busy = true;
     try {
@@ -752,1275 +954,1796 @@
     scheduleSave();
   }
 
-  function setResolution(value: string): void {
-    const [w, h] = value.split('x').map(Number);
-    if (w && h) {
-      settings.recording.width = w;
-      settings.recording.height = h;
-      scheduleSave();
-    }
+  /** 畫質檔位：一次寫入解析度／FPS／影像位元率（音訊位元率固定，不動） */
+  function setQuality(id: QualityId): void {
+    Object.assign(settings.recording, QUALITY_PRESETS[id]);
+    scheduleSave();
   }
 
-  const resolutionValue = $derived(`${settings.recording.width}x${settings.recording.height}`);
+  const quality = $derived(qualityOf(settings.recording));
   const backendError = $derived(snapshot?.lastError ?? null);
+  /** 自動停止（分頁關閉／靜音逾時）：檔案已完整存檔，是提示不是錯誤 → 黃色而非紅色 */
+  const noticeOnly = $derived(!uiError && !!backendError && isAutoStopCode(backendError.code));
   const degraded = $derived(snapshot?.stats?.degraded ?? []);
-  const FORMAT_EFFICIENCY: Record<RecordingFormat, number> = {
-    auto: 0.7,
-    'mp4-h264': 0.7,
-    'webm-h264': 0.7,
-    'webm-vp8': 0.75,
-    'webm-vp9': 0.55,
-    'mp4-hevc': 0.55,
-    'webm-av1': 0.45,
-  };
-  const estCapGbPerHour = $derived(
-    ((settings.recording.videoBitsPerSecond + settings.recording.audioBitsPerSecond) * 3600) / 8 / 1e9,
-  );
-  const estTypicalGbPerHour = $derived(
-    Math.min(
-      estCapGbPerHour,
-      estCapGbPerHour *
-        (FORMAT_EFFICIENCY[settings.recording.format] ?? 0.7) *
-        (settings.recording.frameRate >= 60 ? 1.2 : 1),
-    ),
-  );
-  const currentMicHint = $derived(
-    MIC_PROCESSING_OPTIONS.find((o) => o.value === settings.recording.mic.processing)?.hintKey,
-  );
 
-  // ---- C-1 目的地一行摘要＋狀態燈（資料來源＝status/get 快取＋queue/status，訂閱 status/update） ----
-  const driveUploadActive = $derived(
-    settings.archive.enabled && settings.archive.uploadToDrive && settings.archive.driveAuthEnabled,
+  // ---- 音訊來源圖示的「有聲」偵測：沿用既有 levels／預覽管線，超過門檻圖示亮起 ----
+  const micLevelNow = $derived(isRecordingPhase ? levels.mic : micPreviewLevel);
+  const tabLive = $derived(
+    settings.recording.tabAudio.enabled && (isRecordingPhase || tabPreviewActive) && levels.tab > 0.02,
   );
-  const aiDesktopActive = $derived(
-    driveUploadActive && settings.archive.aiDesktop.enabled && !!settings.archive.aiDesktop.folderId,
-  );
-  const destLabel = $derived(
-    aiDesktopActive
-      ? t('destAiDesktop', settings.archive.aiDesktop.kbName || settings.archive.aiDesktop.folderName)
-      : driveUploadActive
-        ? t('destDrive', settings.archive.subfolder || 'Capyture')
-        : t('destLocal'),
-  );
-  /** 狀態燈：ok=綠、warn=黃（過期／後端 down／有待補上傳）、off=灰（純本機） */
-  const destLight = $derived.by(() => {
-    if ((queueInfo?.pendingUploads ?? 0) > 0) return 'warn';
-    if (!driveUploadActive) return 'off';
-    if (connStatus?.drive === 'expired') return 'warn';
-    if (aiDesktopActive && connStatus?.aiDesktop === 'down') return 'warn';
-    return connStatus?.drive === 'ok' ? 'ok' : 'off';
-  });
-  const destLightTitle = $derived(
-    destLight === 'ok' ? t('statusOk') : destLight === 'warn' ? t('statusWarn') : t('statusOff'),
-  );
-  /** 未設定任何歸檔目的地 → 摘要列變成 3 步驟精靈入口（C-2） */
-  const archiveUnconfigured = $derived(!settings.archive.enabled);
+  const micLive = $derived(settings.recording.mic.enabled && micGranted && micLevelNow > 0.02);
 
-  /** 目的地摘要點擊：未設定 → 開精靈；已設定 → 進設定頁並展開歸檔區塊 */
-  function onDestRowClick(): void {
-    if (archiveUnconfigured) {
-      wizardOpen = !wizardOpen;
-      if (wizardOpen) {
-        wizardStep = 1;
-        wizError = null;
-      }
-      return;
-    }
-    archiveOpen = true;
-    openSettings();
-  }
-
-  // ---- 目的地優先 façade：本機／Google Drive／AI Desktop ↔ 機制開關 ----
-  // 底層 settings schema 完全不動；精靈步驟①與設定區 segmented control 走同一條寫入路徑。
-
+  // ---- 目的地 façade：本機／Google Drive／AI Desktop ↔ 機制開關 ----
+  // 底層 settings schema 完全不動；「儲存位置」下拉走同一條寫入路徑。
   type ArchiveDest = 'local' | 'drive' | 'ai';
 
-  /** 目前目的地（selector 選中值）：由機制開關 derived——
-   *  aiDesktop.enabled 優先 → uploadToDrive → 本機；精靈完成後自動反映選擇 */
   const archiveDest: ArchiveDest = $derived(
     settings.archive.aiDesktop.enabled ? 'ai' : settings.archive.uploadToDrive ? 'drive' : 'local',
+  );
+
+  const driveConnected = $derived(!!driveStatus?.connected);
+  /** AI Desktop 可用：Drive 已連線＋網址已驗證（或先前已選過歸檔資料夾） */
+  const aiLinked = $derived(
+    driveConnected &&
+      !!settings.archive.aiDesktop.baseUrl &&
+      (aiVerified || !!settings.archive.aiDesktop.folderId),
+  );
+  const destConnected = $derived(
+    archiveDest === 'local' ? true : archiveDest === 'drive' ? driveConnected : aiLinked,
+  );
+
+  const destName = $derived(
+    archiveDest === 'ai' ? t('destSegAi') : archiveDest === 'drive' ? t('destSegDrive') : t('destSegLocal'),
+  );
+  const localFolder = $derived(settings.archive.subfolder || 'BSOS Record');
+  /** 主畫面「儲存位置：」後面的路徑；設定頁的「儲存位置資訊」也用同一組來源 */
+  const destPath = $derived(
+    archiveDest === 'local' ? t('localPathInfo', localFolder)
+    : archiveDest === 'drive' ? t('drivePathInfo', settings.archive.driveFolderName || localFolder)
+    : t('aiPathInfo', settings.archive.aiDesktop.folderName || settings.archive.aiDesktop.kbName || localFolder),
+  );
+  const destTail = $derived(
+    archiveDest === 'local' ? ` / ${t('localPathInfo', localFolder)}`
+    : archiveDest === 'drive' ? ` / ${settings.archive.driveFolderName || localFolder}`
+    : ` / ${settings.archive.aiDesktop.folderName || settings.archive.aiDesktop.kbName || localFolder}`,
+  );
+  /** 主畫面重新連線圖示：雲端目的地＋（沒 client secret 常需重連｜或連線已過期） */
+  const showRelink = $derived(
+    archiveDest !== 'local' && (!driveStatus?.hasCustomSecret || connStatus?.drive === 'expired'),
   );
 
   /** 目的地 → 機制開關：本機＝關上傳＋關 AI；Drive／AI＝開上傳＋開 Drive 連線（AI 再開 aiDesktop）。
    *  本機不動 driveAuthEnabled——已連的 Google 帳號保留，改回 Drive 免重連。切換即落盤。 */
   async function applyArchiveDest(dest: ArchiveDest): Promise<void> {
+    settings.archive.enabled = dest !== 'local';
     settings.archive.uploadToDrive = dest !== 'local';
     settings.archive.aiDesktop.enabled = dest === 'ai';
     if (dest !== 'local') settings.archive.driveAuthEnabled = true;
     await saveSettings($state.snapshot(settings));
-    await refreshDriveStatus(); // 連線狀態行／精靈第 2 步的顯示依 driveStatus
+    await refreshDriveStatus();
   }
 
-  /** 設定區 segmented control 點擊：persist＋復位 AI Desktop 連線卡（含網址預填） */
-  async function onDestSelect(dest: ArchiveDest): Promise<void> {
-    if (dest === archiveDest) return;
-    wizError = null;
-    await applyArchiveDest(dest);
-    onAiDesktopToggle(); // 清 aiError／aiFolders；選 AI Desktop 時預填既有網址
-  }
+  // ---- 設定頁下拉選單的選項 ----
+  const locOptions = $derived<DdOption[]>([
+    { value: 'local', label: t('destSegLocal') },
+    {
+      value: 'drive',
+      label: t('destSegDrive'),
+      hint: `（${driveConnected ? t('connectedShort') : t('notConnectedShort')}）`,
+      disabled: !driveConnected,
+    },
+    {
+      value: 'ai',
+      label: t('destSegAi'),
+      hint: `（${aiLinked ? t('connectedShort') : t('notConnectedShort')}）`,
+      disabled: !aiLinked,
+    },
+  ]);
+  const locLabel = $derived(
+    archiveDest === 'local'
+      ? t('destSegLocal')
+      : `${destName}（${destConnected ? t('connectedShort') : t('notConnectedShort')}）`,
+  );
 
-  // ---- C-2 首次設定精靈：重用既有 connectDrive / connectAiDesktop / 資料夾函式 ----
+  const micOptions = $derived<DdOption[]>([
+    { value: '', label: t('defaultDevice') },
+    ...micDevices.map((d) => ({ value: d.deviceId, label: d.label || t('micNameFallback') })),
+  ]);
+  const micLabelNow = $derived(
+    micOptions.find((o) => o.value === (settings.recording.mic.deviceId ?? ''))?.label ?? t('defaultDevice'),
+  );
 
-  /** 第 1 步：選目的地。選本機＝跳過（archive 維持關閉，零設定即可用） */
-  async function wizardPickDest(dest: ArchiveDest): Promise<void> {
-    if (dest === 'local') {
-      wizardOpen = false;
-      return;
-    }
-    wizardDest = dest;
-    settings.archive.enabled = true;
-    await applyArchiveDest(dest);
-    // Google 已連過（例如重跑精靈）→ 直接進第 3 步，省一次點擊
-    wizardStep = driveStatus?.connected ? 3 : 2;
-  }
+  const themeOptions = $derived<DdOption[]>([
+    { value: 'system', label: t('themeSystem') },
+    { value: 'light', label: t('themeLight') },
+    { value: 'dark', label: t('themeDark') },
+  ]);
+  const themeLabelNow = $derived(themeOptions.find((o) => o.value === settings.ui.theme)?.label ?? '');
 
-  /** 第 2 步：連 Google（重用既有 connectDrive；成功自動前進、失敗原地顯示） */
-  async function wizardConnectGoogle(): Promise<void> {
-    wizError = null;
-    await connectDrive();
-    if (driveStatus?.connected) {
-      wizardStep = 3;
-    } else if (uiError) {
-      // 錯誤改在精靈卡內原地顯示（人話），不佔頂部橫幅
-      wizError = uiError;
-      uiError = null;
-    }
-  }
+  const langOptions = $derived<DdOption[]>([
+    { value: 'auto', label: t('langAuto') },
+    ...LOCALE_OPTIONS.map((lo) => ({ value: lo.id, label: lo.native })),
+  ]);
+  const langLabelNow = $derived(langOptions.find((o) => o.value === settings.ui.language)?.label ?? '');
 
-  /** 第 2 步（此組建無內建 Google client）：原地貼 Client ID → 走既有的
-   *  drive/setClientId（saveSecret 加密路徑，與設定頁同一條）→ 立刻互動授權。 */
-  async function wizardSaveClientIdAndConnect(): Promise<void> {
-    const value = clientIdInput.trim();
-    if (!value || busy) return;
-    wizError = null;
-    busy = true;
-    try {
-      await send('background', 'drive/setClientId', { clientId: value });
-      clientIdInput = ''; // 與設定頁相同：存檔即清空、不留明文
-      await refreshDriveStatus();
-    } catch (e) {
-      wizError = toMessage(e);
-      return;
-    } finally {
-      busy = false;
-    }
-    await wizardConnectGoogle();
-  }
+  const qualityOptions = $derived<DdOption[]>(
+    QUALITY_IDS.map((id) => ({ value: id, label: t(QUALITY_LABEL[id]) })),
+  );
+  const formatOptions = $derived<DdOption[]>(
+    FORMAT_OPTIONS.map((o) => ({
+      value: o.value,
+      label: `${t(o.labelKey)}${formatSupport[o.value] ? '' : t('fmtUnsupported')}`,
+      disabled: !formatSupport[o.value],
+    })),
+  );
+  const formatLabelNow = $derived(
+    formatOptions.find((o) => o.value === settings.recording.format)?.label ?? '',
+  );
 
-  function wizardFinish(): void {
-    wizardOpen = false;
-    // 完成後刷新狀態燈（background 已在 drive/connect 成功時刷新快取）
-    void send('background', 'status/get', undefined)
-      .then((st) => (connStatus = st))
-      .catch(() => {});
-  }
+  const driveFolderOptions = $derived<DdOption[]>(
+    (driveFolders ?? []).map((f) => ({ value: f.id, label: f.name })),
+  );
+  const driveFolderLabel = $derived(settings.archive.driveFolderName || t('pickFolderNone'));
+
+  const aiFolderOptions = $derived<DdOption[]>(
+    (aiLinkedFolders ?? []).map((f) => ({ value: f.folder_id, label: `${f.folder_name}（${f.kb_name}）` })),
+  );
+  const aiFolderLabel = $derived(settings.archive.aiDesktop.folderName || t('pickFolderNone'));
+
+  /** 連線設定分頁的狀態膠囊（需求 5：兩個分頁各自顯示連線狀態） */
+  const connTargetName = $derived(connTab === 'drive' ? 'Google Drive' : 'AI Desktop');
+  const connTargetOk = $derived(connTab === 'drive' ? driveConnected : aiLinked);
 </script>
 
-<main data-theme={settings.ui.theme} style="zoom: {FONT_ZOOM[settings.ui.fontScale] ?? 1}">
-  <header>
-    <img class="logo-img" src={settings.ui.theme === 'capy' ? '/icon/capy-32.png' : '/icon/32.png'} alt="" />
-    <h1>{view === 'settings' ? t('settingsTitle') : 'Capyture'}</h1>
-    {#if isRecordingPhase}
-      <span class="badge" class:paused={sessionState === 'paused'}>
-        {sessionState === 'paused' ? t('badgePaused') : t('badgeRec')}
-      </span>
-    {/if}
-    {#if view === 'main'}
-      <button class="icon-btn" title={t('settingsTitle')} onclick={openSettings}>
-        {#if settings.ui.theme === 'capy'}🐾{:else}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>{/if}
-      </button>
-    {:else}
-      <button class="icon-btn" title={t('backBtn')} onclick={() => (view = 'main')}>←</button>
-    {/if}
-  </header>
+<svelte:window onclick={() => (openMenu = '')} />
 
-  {#if uiError || backendError}
-    <div class="banner error">
-      <span>{uiError ?? errorMessage((backendError?.code ?? 'UNKNOWN') as ErrCode)}</span>
-      <button class="link" onclick={dismissError}>{t('gotIt')}</button>
-    </div>
-  {/if}
+<main data-theme={effectiveTheme}>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="cap-info" viewBox="0 0 10.83 10.83"><path fill="currentColor" d="M10.38,3.27c-.55-1.26-1.55-2.26-2.82-2.82C6.2-.15,4.63-.15,3.27.45,2,1,1,2,.45,3.27c-1.19,2.71.07,5.9,2.8,7.11.69.31,1.43.46,2.16.46.66,0,1.32-.12,1.95-.37,1.36-.53,2.43-1.56,3.02-2.9.6-1.37.6-2.93,0-4.3ZM9.62,7.23c-.5,1.14-1.41,2.01-2.56,2.46-1.13.44-2.37.41-3.48-.08C1.27,8.59.21,5.9,1.21,3.6c.47-1.07,1.32-1.92,2.39-2.39.58-.25,1.2-.38,1.81-.38s1.24.13,1.81.38c1.07.47,1.92,1.32,2.39,2.39.5,1.15.5,2.48,0,3.63Z"/><path fill="currentColor" d="M5.4,4.27c-.29,0-.56.23-.56.55v3.45c0,.33.28.56.58.56.3,0,.56-.24.56-.57v-3.44c0-.32-.28-.55-.58-.55Z"/><path fill="currentColor" d="M5.34,2.01c-.44.04-.73.43-.68.85.05.4.42.71.83.66.41-.04.71-.41.67-.83-.04-.4-.39-.72-.83-.68Z"/></symbol>
+    <symbol id="cap-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+    <symbol id="cap-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
+    <symbol id="cap-volume" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="cap-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+    <symbol id="cap-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="cap-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></symbol>
+    <symbol id="cap-pause" viewBox="0 0 24 24"><path d="M8.5 4v16"/><path d="M15.5 4v16"/></symbol>
+    <symbol id="cap-play" viewBox="0 0 24 24"><path d="M7 4l12 8-12 8V4z"/></symbol>
+    <symbol id="cap-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></symbol>
+    <symbol id="cap-relink" viewBox="0 0 9.8 11.22"><path fill="currentColor" d="M1.66,8.45c1.03,1.58,3.04,2.18,4.76,1.45s2.66-2.54,2.28-4.37-1.93-3.08-3.79-3.08h-1.28s.55.56.55.56c.2.2.2.52.01.71s-.52.22-.72.01l-1.44-1.44c-.19-.19-.2-.5-.01-.7L3.48.14c.2-.2.52-.17.7.02.19.2.2.51,0,.71l-.55.56h1.37c2.78.06,4.95,2.43,4.79,5.17-.17,2.96-2.9,5.07-5.79,4.53S-.66,7.67.23,4.83c.08-.25.33-.42.61-.35.26.06.46.34.37.63-.35,1.12-.2,2.34.45,3.34Z"/></symbol>
+  </svg>
 
-  {#if view === 'main' && driveUploadActive && connStatus?.drive === 'expired'}
-    <!-- C-6 pre-flight 提示：非阻斷、一鍵重連；錄影照常進行並自動補上傳 -->
-    <div class="banner warn">
-      <span>{t('driveExpiredHint')}</span>
-      <button class="link" disabled={busy} onclick={connectDrive}>{t('reconnectBtn')}</button>
-    </div>
-  {/if}
-
-  {#if snapshot?.lastResult && sessionState === 'idle'}
-    <div class="banner success">
-      {t('savedBanner', snapshot.lastResult.fileName, formatSize(snapshot.lastResult.sizeBytes))}
-      {#if snapshot.lastResult.driveLink}
-        <a class="banner-link" href={snapshot.lastResult.driveLink} target="_blank" rel="noreferrer">
-          {t('openInDrive')}
-        </a>
-      {/if}
-      {#if snapshot.lastResult.uploadQueued}
-        <!-- C-3：上傳沒完成但錄影安全——已排入補上傳，連線恢復後自動重傳 -->
-        <div style="font-size: 11px; opacity: 0.9; margin-top: 2px;">{t('uploadQueuedLine')}</div>
-      {/if}
-      {#if snapshot.lastResult.aiDesktop?.queued}
-        <!-- AI Desktop 回流：轉錄已排入＋配對到的會議與 tags（自動同步，零操作） -->
-        <div style="font-size: 11px; opacity: 0.9; margin-top: 2px;">
-          {snapshot.lastResult.aiDesktop.matchedTitle
-            ? t('aiDesktopQueuedMatched', snapshot.lastResult.aiDesktop.matchedTitle)
-            : t('aiDesktopQueuedLine')}
-          {#if snapshot.lastResult.aiDesktop.tags.length > 0}
-            <span style="opacity: 0.8">（{snapshot.lastResult.aiDesktop.tags.join('、')}）</span>
-          {/if}
-        </div>
-      {/if}
-    </div>
-  {/if}
-
-  {#if orphans.length > 0 && canEditConfig}
-    <div class="banner warn">
-      <div>{t('orphanBanner', orphans.length)}</div>
-      {#each orphans as o (o.name)}
-        <div class="orphan-row">
-          <span class="orphan-name" title={o.name}>{o.name}（{formatSize(o.sizeBytes)}）</span>
-          <button class="mini" disabled={busy} onclick={() => exportOrphan(o.name)}>{t('rescue')}</button>
-          <button class="mini danger" disabled={busy} onclick={() => deleteOrphan(o.name)}>✕</button>
-        </div>
-      {/each}
-    </div>
-  {/if}
+  <!-- 渲染錯誤保底：單一元件出錯不會讓整個 popup 變成空白，
+       使用者仍看得到訊息並可重試（錄影本身跑在 offscreen，不受影響）。 -->
+  <svelte:boundary onerror={(e) => log.error('popup render failed', e)}>
+    {#snippet failed(_error: unknown, reset: () => void)}
+      <div class="crash">
+        <span>{errorMessage('UNKNOWN')}</span>
+        <button class="btn outline sm" onclick={reset}>{t('mpRetry')}</button>
+      </div>
+    {/snippet}
 
   {#if view === 'main'}
-  {#if sessionState === 'countdown'}
-    <section class="card center">
-      <div class="count">{snapshot?.countdownRemaining ?? ''}</div>
-      <button class="secondary" onclick={() => act('session/cancelCountdown')}>{t('cancel')}</button>
-    </section>
-  {:else if isRecordingPhase}
-    <section class="card">
-      <div class="stats">
-        <span class="timer">{formatDuration(snapshot?.stats?.durationMs ?? 0)}</span>
-        <span class="size">{formatSize(snapshot?.stats?.bytesWritten ?? 0)}</span>
-      </div>
-      <div class="tab-title" title={snapshot?.recordingTab?.title}>
-        {snapshot?.recordingTab?.title ?? ''}
-      </div>
-      {#if degraded.includes('MIC_FAILED')}
-        <div class="chip">{t('chipMicFailed')}</div>
+    <!-- ═══════════ 主畫面 ═══════════ -->
+    <header class="app-header">
+      <img
+        class="brand-logo"
+        src={effectiveTheme === 'dark' ? '/img/bsos_record_dark.svg' : '/img/bsos_record.svg'}
+        alt="BSOS RECORD"
+      />
+      <span class="spacer"></span>
+      {#if isRecordingPhase}
+        <span class="rec-badge" class:paused={sessionState === 'paused'} title={sessionState === 'paused' ? t('badgePaused') : t('badgeRec')}>
+          <svg role="img" aria-label="REC" viewBox="0 0 52.6 22.42"><g><rect fill="none" stroke="currentColor" stroke-width="1.36" x=".68" y=".68" width="51.25" height="21.06" rx="10.53" ry="10.53"></rect><path fill="currentColor" d="M9.65,16.18V6.28c0-.19.09-.28.27-.28h3.26c2.7,0,3.87.7,3.87,2.98,0,1.38-.8,2.38-1.94,2.73-.13.03-.19.06-.19.14,0,.05.02.08.08.17l2.49,3.96c.13.19.14.25.14.33s-.06.14-.19.14h-2.07c-.17,0-.3-.06-.38-.2l-2.27-3.9c-.08-.13-.13-.17-.3-.17h-.33c-.11,0-.16.05-.16.16v3.85c0,.19-.09.27-.28.27h-1.74c-.17,0-.27-.08-.27-.27ZM12.88,10.62c1.08,0,1.79-.5,1.79-1.63s-.55-1.57-1.74-1.57h-.78c-.11,0-.17.06-.17.19v2.84c0,.13.06.17.17.17h.74Z"></path><path fill="currentColor" d="M19.41,16.18V6.28c0-.2.08-.28.27-.28h5.91c.2,0,.28.08.28.27v1.19c0,.19-.08.27-.28.27h-3.64c-.11,0-.17.05-.17.19v2.1c0,.13.06.19.17.19h2.9c.19,0,.27.08.27.25v1.19c0,.19-.08.27-.27.27h-2.9c-.11,0-.17.06-.17.19v2.43c0,.14.06.2.19.2h3.95c.2,0,.25.1.25.28v1.19c0,.17-.05.25-.25.25h-6.24c-.19,0-.27-.08-.27-.27Z"></path><path fill="currentColor" d="M27.49,11.4c0-3.54,1.86-5.62,5.56-5.62.8,0,1.6.16,2.24.39.34.13.41.22.41.5v1.21c0,.24-.05.31-.22.31-.25,0-1.07-.66-2.38-.66-1.93,0-3.17,1.25-3.17,3.78,0,2.26,1.1,3.59,3.17,3.59,1.49,0,2.1-.69,2.41-.69.14,0,.19.09.19.24v1.19c0,.31-.11.45-.56.64-.53.22-1.46.36-2.46.36-3.53,0-5.19-2.07-5.19-5.23Z"></path><circle fill="currentColor" cx="41.93" cy="11.51" r="2.36"></circle></g></svg>
+        </span>
       {/if}
-      {#if degraded.includes('FORMAT_FALLBACK')}
-        <div class="chip">{t('chipFormatFallback')}</div>
-      {/if}
-      {#if degraded.includes('TAB_AUDIO_MISSING')}
-        <div class="chip">{t('chipTabAudioMissing')}</div>
-      {/if}
-      <div class="controls">
-        {#if sessionState === 'recording'}
-          <button class="secondary" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/pause')}>{t('pause')}</button>
-        {:else}
-          <button class="secondary" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/resume')}>{t('resume')}</button>
-        {/if}
-        <button class="stop" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/stop')}>{t('stopSave')}</button>
+      <button class="icon-btn" title={t('settingsTitle')} aria-label={t('settingsTitle')} onclick={openSettings}>
+        <svg class="ico" width="16" height="16"><use href="#cap-settings"></use></svg>
+      </button>
+    </header>
+
+    {#if uiError || backendError}
+      <div class="banner dismissible" class:error={!noticeOnly} class:warn={noticeOnly}>
+        <span>{uiError ?? errorMessage((backendError?.code ?? 'UNKNOWN') as ErrCode)}</span>
+        <button class="link" onclick={dismissError}>{t('gotIt')}</button>
       </div>
-    </section>
-  {:else if sessionState === 'stopping' || sessionState === 'saving'}
-    <section class="card center">
-      <div class="spinner"></div>
-      <div class="dim">
-        {sessionState === 'stopping'
-          ? t('stoppingMsg')
-          : snapshot?.uploadProgress != null
-            ? t('uploadingMsg', Math.round((snapshot.uploadProgress ?? 0) * 100))
-            : t('savingMsg')}
+    {/if}
+
+    {#if orphans.length > 0 && canEditConfig}
+      <div class="banner warn">
+        <div>{t('orphanBanner', orphans.length)}</div>
+        {#each orphans as o (o.name)}
+          <div class="orphan-row">
+            <span class="orphan-name" title={o.name}>{o.name}（{formatSize(o.sizeBytes)}）</span>
+            <button class="mini" disabled={busy} onclick={() => exportOrphan(o.name)}>{t('rescue')}</button>
+            <button class="mini danger" disabled={busy} onclick={() => deleteOrphan(o.name)}>✕</button>
+          </div>
+        {/each}
       </div>
-      {#if snapshot?.uploadProgress != null}
-        <div class="progress">
-          <div class="progress-fill" style="width: {Math.round((snapshot.uploadProgress ?? 0) * 100)}%"></div>
+    {/if}
+
+    <!-- 目前所在分頁 -->
+    <div class="current-tab">
+      <p class="block-label">{t('currentTabLabel')}</p>
+      <span class="tab-title" title={activeTab?.title}>{activeTab?.title ?? t('loading')}</span>
+    </div>
+
+    {#if isRecordingPhase}
+      <!-- 錄製中：計時＋控制 -->
+      <div class="rec-block">
+        <div class="stats">
+          <span class="timer">{formatDuration(snapshot?.stats?.durationMs ?? 0)}</span>
+          <span class="stats-right">
+            <span class="size">{formatSize(snapshot?.stats?.bytesWritten ?? 0)}</span>
+            <!-- 靜音自動停止的功能引導：只在錄製中出現，資訊點就在計時器旁 -->
+            {@render help(t('silenceHint', SILENCE_TIMEOUT_MIN, SILENCE_GRACE_MIN), 'right')}
+          </span>
         </div>
-      {/if}
-    </section>
-  {:else}
-    <section class="card">
-      <div class="tab-title" title={activeTab?.title}>{activeTab?.title ?? t('loading')}</div>
+        {#if degraded.includes('MIC_FAILED')}<div class="chip">{t('chipMicFailed')}</div>{/if}
+        {#if degraded.includes('FORMAT_FALLBACK')}<div class="chip">{t('chipFormatFallback')}</div>{/if}
+        {#if degraded.includes('TAB_AUDIO_MISSING')}<div class="chip">{t('chipTabAudioMissing')}</div>{/if}
+        <div class="controls">
+          {#if sessionState === 'recording'}
+            <button class="btn outline pill md" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/pause')}>
+              <svg class="ico" width="14" height="14"><use href="#cap-pause"></use></svg>
+              {t('pause')}
+            </button>
+          {:else}
+            <button class="btn outline pill md" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/resume')}>
+              <svg class="ico" width="14" height="14"><use href="#cap-play"></use></svg>
+              {t('resume')}
+            </button>
+          {/if}
+          <button class="btn primary pill md grow" disabled={busy} title={t('shortcutsHint')} onclick={() => act('session/stop')}>
+            <svg class="ico" width="14" height="14"><use href="#cap-save"></use></svg>
+            {t('stopSave')}
+          </button>
+        </div>
+      </div>
+    {:else if sessionState === 'stopping' || sessionState === 'saving'}
+      <div class="saving-block">
+        <div class="spinner"></div>
+        <div class="dim-text">
+          {sessionState === 'stopping'
+            ? t('stoppingMsg')
+            : snapshot?.uploadProgress != null
+              ? t('uploadingMsg', Math.round((snapshot.uploadProgress ?? 0) * 100))
+              : t('savingMsg')}
+        </div>
+        {#if snapshot?.uploadProgress != null}
+          <div class="progress">
+            <div class="progress-fill" style="width: {Math.round((snapshot.uploadProgress ?? 0) * 100)}%"></div>
+          </div>
+        {/if}
+      </div>
+    {:else}
       {#if noAudioSelected}
         <div class="banner warn">
           {t('noAudioWarn')}{#if noAudioConfirmed}{t('noAudioWarnAgain')}{/if}
         </div>
       {/if}
-      <button
-        class="record"
-        disabled={busy || !activeTab}
-        title={t('hintSwitchTab')}
-        onclick={startRecording}
-      >
-        {noAudioSelected && noAudioConfirmed ? t('confirmNoAudioBtn') : t('startRecord')}
-      </button>
-
-      <!-- C-1 目的地一行摘要＋狀態燈：打開就知道「按下去會存到哪、能不能用」。
-           資料全來自 background 快取（毫秒級，無 spinner）；點擊展開歸檔設定／精靈 -->
-      <button class="dest-row" title={archiveUnconfigured ? t('wizEntry') : t('destChangeHint')} onclick={onDestRowClick}>
-        {#if archiveUnconfigured}
-          <span class="dest-dot off">●</span>
-          <span class="dest-text">{t('wizEntry')}</span>
-        {:else}
-          <span class="dest-dot {destLight}" title={destLightTitle}>●</span>
-          <span class="dest-text">{t('destSaveTo')}{destLabel}</span>
-        {/if}
-        <span class="chev-sm">▾</span>
-      </button>
-      {#if (queueInfo?.pendingUploads ?? 0) > 0}
-        <div class="dest-pending">{t('pendingUploads', queueInfo?.pendingUploads ?? 0)}</div>
-      {/if}
-
-      <details class="inline-collapse">
-        <summary>{t('fileMetaSummary')}<span class="chev-sm">▾</span></summary>
-        <div class="inline-body">
-          <label class="field">
-            {t('fileNameLabel')}
-            <input class="text" bind:value={fileBase} placeholder={t('fileNamePh')} />
-          </label>
-          {#if settings.archive.enabled}
-            <div class="meta-grid">
-              <input class="text" placeholder={t('meetingIdPh')} bind:value={metaMeetingId} />
-              <input class="text" placeholder={t('projectPh')} bind:value={metaProject} />
-            </div>
-          {/if}
-        </div>
-      </details>
-    </section>
-
-    {#if wizardOpen}
-      <!-- C-2 首次設定精靈（輕量版）：3 步驟卡，全部重用既有連線／資料夾函式，
-           隨時可「跳過（先存本機）」——跳過＝零設定的本機 happy path -->
-      <section class="card wizard">
-        <h2>{t('wizTitle')}</h2>
-        {#if wizardStep === 1}
-          <div class="sub-title">{t('wizStep1')}</div>
-          <div class="wiz-dests">
-            <button class="secondary small" onclick={() => wizardPickDest('ai')}>{t('wizDestAi')}</button>
-            <button class="secondary small" onclick={() => wizardPickDest('drive')}>{t('wizDestDrive')}</button>
-            <button class="secondary small" onclick={() => wizardPickDest('local')}>{t('wizDestLocal')}</button>
-          </div>
-        {:else if wizardStep === 2}
-          <div class="sub-title">
-            {t('wizStep2')}
-            {#if driveStatus && !driveStatus.configured && !driveStatus.hasCustomId}
-              <span class="info" title={t('wizClientIdHelp')}>?</span>
-            {/if}
-          </div>
-          {#if driveStatus?.connected}
-            <div class="hint ok-text">{t('wizConnected')}</div>
-            <div class="btn-row">
-              <button class="small primary" onclick={() => (wizardStep = 3)}>{t('wizNext')}</button>
-            </div>
-          {:else if driveStatus && !driveStatus.configured && !driveStatus.hasCustomId}
-            <!-- 無內建 Google client：原地貼 Client ID（同設定頁的加密儲存路徑），存好立刻連結 -->
-            <input
-              class="text"
-              type="password"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder={t('clientIdPh')}
-              bind:value={clientIdInput}
-              disabled={busy}
-              onkeydown={(e) => e.key === 'Enter' && wizardSaveClientIdAndConnect()}
-            />
-            <button
-              class="secondary small"
-              disabled={busy || !clientIdInput.trim()}
-              onclick={wizardSaveClientIdAndConnect}
-            >
-              {t('connectBtn')}
-            </button>
-          {:else}
-            <button class="secondary small" disabled={busy} onclick={wizardConnectGoogle}>{t('connectBtn')}</button>
-          {/if}
-          {#if wizError}
-            <div class="hint warn-text">{wizError}</div>
-          {/if}
-        {:else if wizardDest === 'ai'}
-          <div class="sub-title">{t('wizStep3Ai')}</div>
-          {#if settings.archive.aiDesktop.folderId}
-            <div class="hint ok-text">
-              {t('aiDesktopLinked', settings.archive.aiDesktop.folderName, settings.archive.aiDesktop.kbName)}
-            </div>
-            <div class="btn-row">
-              <button class="small primary" onclick={wizardFinish}>{t('wizDone')}</button>
-            </div>
-          {:else}
-            <!-- 重用既有 AI Desktop 連線流程：網址 → 選/建 KB 資料夾 -->
-            <input
-              type="text"
-              placeholder={t('aiDesktopUrlPh')}
-              bind:value={aiUrlInput}
-              disabled={aiBusy}
-              onkeydown={(e) => e.key === 'Enter' && connectAiDesktop()}
-            />
-            <button class="secondary small" disabled={aiBusy || !aiUrlInput.trim()} onclick={connectAiDesktop}>
-              {aiBusy ? t('aiDesktopConnecting') : t('aiDesktopConnect')}
-            </button>
-            {#if aiFolders}
-              <div class="hint">{aiFolders.length === 0 ? t('aiDesktopNoFolders') : t('aiDesktopPickFolder')}</div>
-              {#each aiFolders as f (f.folder_id)}
-                <button class="secondary small" onclick={() => selectAiFolder(f)}>
-                  {f.folder_name}（{f.kb_name}）
-                </button>
-              {/each}
-              <input
-                type="text"
-                placeholder={t('aiDesktopNewFolderPh')}
-                bind:value={aiNewFolderName}
-                disabled={aiCreating}
-                onkeydown={(e) => e.key === 'Enter' && createAiFolder()}
-              />
-              <button class="secondary small" disabled={aiCreating || !aiNewFolderName.trim()} onclick={createAiFolder}>
-                {aiCreating ? t('aiDesktopCreating') : t('aiDesktopCreate')}
-              </button>
-            {/if}
-            {#if aiError}
-              <div class="hint" style="color: var(--danger, #e5484d)">{aiError}</div>
-            {/if}
-          {/if}
-        {:else}
-          <div class="sub-title">{t('wizStep3Drive', settings.archive.subfolder || 'Capyture')}</div>
-          <div class="btn-row">
-            <button class="small primary" onclick={wizardFinish}>{t('wizDone')}</button>
-          </div>
-        {/if}
-        <div class="divider"></div>
-        <button class="link" onclick={() => (wizardOpen = false)}>{t('wizSkip')}</button>
-      </section>
-    {/if}
-  {/if}
-
-  <!-- 音訊 -->
-  <section class="card">
-    <h2>{t('audioTitle')}</h2>
-
-    <div class="source">
-      <div class="source-head">
-        <label class="toggle">
-          <input
-            type="checkbox"
-            bind:checked={settings.recording.tabAudio.enabled}
-            disabled={!canEditConfig}
-            onchange={scheduleSave}
-          />
-          {t('tabAudioLabel')}
-        </label>
-        <span class="gain-val" class:dim={!settings.recording.tabAudio.enabled}>
-          {Math.round(settings.recording.tabAudio.gain * 100)}%
-        </span>
-      </div>
-      <input
-        class="slider"
-        type="range"
-        min="0"
-        max="2"
-        step="0.05"
-        value={settings.recording.tabAudio.gain}
-        disabled={!settings.recording.tabAudio.enabled}
-        oninput={(e) => onGainInput('tab', Number(e.currentTarget.value))}
-      />
-      <VolumeMeter
-        level={levels.tab}
-        active={settings.recording.tabAudio.enabled && (isRecordingPhase || tabPreviewActive)}
-      />
-    </div>
-
-    <div class="source">
-      <div class="source-head">
-        <label class="toggle">
-          <input
-            type="checkbox"
-            bind:checked={settings.recording.mic.enabled}
-            disabled={!canEditConfig}
-            onchange={scheduleSave}
-          />
-          {t('micLabel')}
-        </label>
-        <span class="gain-val" class:dim={!settings.recording.mic.enabled}>
-          {Math.round(settings.recording.mic.gain * 100)}%
-        </span>
-      </div>
-      <input
-        class="slider"
-        type="range"
-        min="0"
-        max="2"
-        step="0.05"
-        value={settings.recording.mic.gain}
-        disabled={!settings.recording.mic.enabled}
-        oninput={(e) => onGainInput('mic', Number(e.currentTarget.value))}
-      />
-      <VolumeMeter
-        level={isRecordingPhase ? levels.mic : micPreviewLevel}
-        active={settings.recording.mic.enabled && (isRecordingPhase || micGranted)}
-      />
-
-      {#if settings.recording.mic.enabled}
-        {#if !micGranted}
-          <button class="secondary small" onclick={requestMicPermission}>{t('grantMic')}</button>
-        {:else}
-          <select
-            class="full"
-            disabled={!canEditConfig}
-            bind:value={settings.recording.mic.deviceId}
-            onchange={scheduleSave}
-          >
-            <option value={null}>{t('defaultDevice')}</option>
-            {#each micDevices as d (d.deviceId)}
-              <option value={d.deviceId}>{d.label || t('micNameFallback')}</option>
-            {/each}
-          </select>
-          <select
-            class="full"
-            disabled={!canEditConfig}
-            bind:value={settings.recording.mic.processing}
-            title={(currentMicHint ? t(currentMicHint) : '') + t('micModeHintSuffix')}
-            onchange={scheduleSave}
-          >
-            {#each MIC_PROCESSING_OPTIONS as o (o.value)}
-              <option value={o.value}>{t(o.labelKey)}</option>
-            {/each}
-          </select>
-          <!-- 模式說明改為 hover tooltip，減少版面文字 -->
-        {/if}
-      {/if}
-    </div>
-  </section>
-  {:else}
-
-  <!-- 主題 -->
-  <section class="card">
-    <h2>{t('themeLabel')}</h2>
-    <div class="themes">
-      {#each THEMES as th (th.id)}
+      <div class="record-wrap">
         <button
-          class="theme-swatch"
-          class:active={settings.ui.theme === th.id}
-          style="background: {th.bg};"
-          title={t(th.nameKey)}
-          onclick={() => {
-            settings.ui.theme = th.id;
-            applyActionIcon(th.id);
-            scheduleSave();
-          }}
+          class="btn primary pill record"
+          disabled={busy || !activeTab}
+          title={t('hintSwitchTab')}
+          onclick={startRecording}
         >
-          <span class="theme-dot" style="background: {th.accent};"></span>
+          <span class="rec-dot"></span>
+          {noAudioSelected && noAudioConfirmed ? t('confirmNoAudioBtn') : t('startRecord')}
         </button>
-      {/each}
-    </div>
-    <div class="divider"></div>
-    <div class="sub-title">{t('fontSizeLabel')}</div>
-    <div class="fs-row">
-      <button
-        class="fs-btn"
-        class:active={settings.ui.fontScale === 'std'}
-        title={t('fsStd')}
-        onclick={() => {
-          settings.ui.fontScale = 'std';
-          scheduleSave();
-        }}>A</button
-      >
-      <button
-        class="fs-btn fs-l"
-        class:active={settings.ui.fontScale === 'lg'}
-        title={t('fsLg')}
-        onclick={() => {
-          settings.ui.fontScale = 'lg';
-          scheduleSave();
-        }}>A</button
-      >
-      <button
-        class="fs-btn fs-xl"
-        class:active={settings.ui.fontScale === 'xl'}
-        title={t('fsXl')}
-        onclick={() => {
-          settings.ui.fontScale = 'xl';
-          scheduleSave();
-        }}>A</button
-      >
-    </div>
-    <div class="divider"></div>
-    <div class="sub-title">{t('languageLabel')}</div>
-    <select
-      class="full"
-      value={settings.ui.language}
-      onchange={(e) => {
-        settings.ui.language = e.currentTarget.value;
-        setLocale(settings.ui.language);
-        localeRev++;
-        scheduleSave();
-      }}
-    >
-      <option value="auto">{t('langAuto')}</option>
-      {#each LOCALE_OPTIONS as lo (lo.id)}
-        <option value={lo.id}>{lo.native}</option>
-      {/each}
-    </select>
-  </section>
+      </div>
+    {/if}
 
-  <!-- 會議歸檔（收合，可選功能；點主畫面目的地摘要會自動展開） -->
-  <details class="card collapse" bind:open={archiveOpen}>
-    <summary><span class="sum-title">{t('archiveTitle')}</span><span class="chev">▾</span></summary>
-    <div class="collapse-body">
-      <label class="toggle">
-        <input type="checkbox" bind:checked={settings.archive.enabled} onchange={scheduleSave} />
-        {t('archiveEnable')}
-      </label>
-
-      {#if settings.archive.enabled}
-        <!-- 目的地優先（façade）：三選一 segmented control，與精靈步驟①同一語言。
-             機制開關（uploadToDrive × driveAuthEnabled × aiDesktop.enabled）不再直接暴露，
-             統一由 applyArchiveDest 寫入；沒選到的目的地欄位一律不渲染 -->
-        <div class="sub-title">{t('destWhereTitle')}</div>
-        <div class="seg-row" role="radiogroup" aria-label={t('destWhereTitle')}>
-          <button
-            class="seg-btn"
-            class:active={archiveDest === 'local'}
-            role="radio"
-            aria-checked={archiveDest === 'local'}
-            onclick={() => onDestSelect('local')}
-          >
-            {t('destSegLocal')}
-          </button>
-          <button
-            class="seg-btn"
-            class:active={archiveDest === 'drive'}
-            role="radio"
-            aria-checked={archiveDest === 'drive'}
-            onclick={() => onDestSelect('drive')}
-          >
-            {t('destSegDrive')}
-          </button>
-          <button
-            class="seg-btn"
-            class:active={archiveDest === 'ai'}
-            role="radio"
-            aria-checked={archiveDest === 'ai'}
-            onclick={() => onDestSelect('ai')}
-          >
-            {t('destSegAi')}
-          </button>
-        </div>
-
-        {#if archiveDest !== 'local'}
-          <!-- Google 連線狀態行：已連線→帳號＋狀態燈；未連線→原地「連結」；
-               完全沒有 client（mode none）→ 原地貼 Client ID，重用精靈步驟②的
-               wizardSaveClientIdAndConnect（同一條加密儲存＋互動授權路徑） -->
-          {#if driveStatus?.connected}
-            <div class="conn-row">
-              <span class="dest-dot {connStatus?.drive === 'expired' ? 'warn' : 'ok'}" title={connStatus?.drive === 'expired' ? t('statusWarn') : t('statusOk')}>●</span>
-              <span class="conn-text" title={driveStatus.email ?? ''}>{driveStatus.email ?? t('wizConnected')}</span>
-              {#if connStatus?.drive === 'expired'}
-                <button class="mini" disabled={busy} onclick={connectDrive}>{t('reconnectBtn')}</button>
-              {/if}
-            </div>
-          {:else if driveStatus && !driveStatus.configured && !driveStatus.hasCustomId}
-            <div class="conn-row">
-              <span class="dest-dot off" title={t('statusOff')}>●</span>
-              <input
-                class="text"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder={t('clientIdPh')}
-                bind:value={clientIdInput}
-                disabled={busy}
-                onkeydown={(e) => e.key === 'Enter' && wizardSaveClientIdAndConnect()}
-              />
-              <span class="info" title={t('wizClientIdHelp')}>?</span>
-            </div>
-            <div class="btn-row">
-              <button
-                class="small primary"
-                disabled={busy || !clientIdInput.trim()}
-                onclick={wizardSaveClientIdAndConnect}
-              >
-                {t('connectBtn')}
-              </button>
-            </div>
-          {:else}
-            <div class="conn-row">
-              <span class="dest-dot off" title={t('statusOff')}>●</span>
-              <button class="secondary small" disabled={busy} onclick={connectDrive}>{t('connectBtn')}</button>
-            </div>
-          {/if}
-          {#if wizError}
-            <div class="hint warn-text">{wizError}</div>
-          {/if}
-        {/if}
-
-        {#if archiveDest === 'ai'}
-          <!-- AI Desktop 既有三步連線卡：網址＋測試 → 資料夾下拉／新建 → 已連結摘要 -->
-          <div class="sub-title">AI Desktop<span class="info" title={t('aiDesktopInfo')}>?</span></div>
-          {#if settings.archive.aiDesktop.folderId}
-            <div class="hint">
-              {t('aiDesktopLinked', settings.archive.aiDesktop.folderName, settings.archive.aiDesktop.kbName)}
-              <button class="secondary small" onclick={changeAiFolder}>{t('aiDesktopChange')}</button>
-            </div>
-          {:else}
-            <input
-              type="text"
-              placeholder={t('aiDesktopUrlPh')}
-              bind:value={aiUrlInput}
-              disabled={aiBusy}
-              onkeydown={(e) => e.key === 'Enter' && connectAiDesktop()}
-            />
-            <button class="secondary small" disabled={aiBusy || !aiUrlInput.trim()} onclick={connectAiDesktop}>
-              {aiBusy ? t('aiDesktopConnecting') : t('aiDesktopConnect')}
-            </button>
-            {#if aiFolders}
-              <div class="hint">{aiFolders.length === 0 ? t('aiDesktopNoFolders') : t('aiDesktopPickFolder')}</div>
-              {#each aiFolders as f (f.folder_id)}
-                <button class="secondary small" onclick={() => selectAiFolder(f)}>
-                  {f.folder_name}（{f.kb_name}）
-                </button>
-              {/each}
-              <!-- ＋ 新增：後端一步建立 Drive 資料夾＋KB，建立後直接選用 -->
-              <input
-                type="text"
-                placeholder={t('aiDesktopNewFolderPh')}
-                bind:value={aiNewFolderName}
-                disabled={aiCreating}
-                onkeydown={(e) => e.key === 'Enter' && createAiFolder()}
-              />
-              <button class="secondary small" disabled={aiCreating || !aiNewFolderName.trim()} onclick={createAiFolder}>
-                {aiCreating ? t('aiDesktopCreating') : t('aiDesktopCreate')}
-              </button>
-            {/if}
-            {#if aiError}
-              <div class="hint" style="color: var(--danger, #e5484d)">{aiError}</div>
-            {/if}
-          {/if}
-        {:else}
-          <label class="field">
-            {t('subfolderLabel')}
-            <input class="text" bind:value={settings.archive.subfolder} onchange={scheduleSave} placeholder="Capyture" />
-          </label>
-        {/if}
-
-        <!-- 進階（單一收合區，預設收合）：sidecar、錄後開資料夾、手動 Drive 連結清單、
-             自訂 OAuth client——原「歸檔進階選項」＋「Drive 連線（進階）」兩區合併 -->
-        <details class="inline-collapse advanced">
-          <summary>{t('archiveAdvTitle')}<span class="chev-sm">▾</span></summary>
-          <div class="inline-body">
-            <label class="toggle sub no-margin">
-              <input type="checkbox" bind:checked={settings.archive.writeSidecar} onchange={scheduleSave} />
-              {t('sidecarShort')}
-              <span class="info" title={t('sidecarToggle')}>?</span>
-            </label>
-
-            <label class="toggle sub no-margin">
-              <input type="checkbox" bind:checked={settings.archive.openDriveAfterSave} onchange={scheduleSave} />
-              {t('openAfterSaveShort')}
-              <span class="info" title={t('openAfterSave')}>?</span>
-            </label>
-
-            <div class="divider"></div>
-
-            <div class="sub-title">
-              {t('driveLinksTitle', settings.archive.driveLinks.length, MAX_DRIVE_LINKS)}
-              <span class="info" title={t('driveDesktopHint', settings.archive.subfolder || 'Capyture')}>?</span>
-            </div>
-
-            {#if settings.archive.driveLinks.length > 0}
-              <div class="links">
-                {#each settings.archive.driveLinks as l (l.url)}
-                  <div class="link-row">
-                    <input
-                      type="radio"
-                      name="activeLink"
-                      value={l.url}
-                      bind:group={settings.archive.activeDriveLink}
-                      onchange={scheduleSave}
-                    />
-                    {#if classifyDriveUrl(l.url).level === 'ok'}
-                      <span class="ok-dot" title={t('linkOkFolder')}>✓</span>
-                    {:else}
-                      <span class="warn-dot" title={t(classifyDriveUrl(l.url).msgKey)}>!</span>
-                    {/if}
-                    <a class="link-name" href={l.url} target="_blank" rel="noreferrer" title={l.url}>
-                      {l.name || l.url}
-                    </a>
-                    <button class="mini danger" title={t('removeTitle')} onclick={() => removeLink(l.url)}>✕</button>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-
-            {#if settings.archive.driveLinks.length < MAX_DRIVE_LINKS}
-              <div class="add-link">
-                <input class="text" placeholder={t('linkNamePh')} bind:value={newLinkName} />
-                <input class="text" placeholder={t('linkUrlPh')} bind:value={newLinkUrl} />
-                {#if newLinkStatus}
-                  <div
-                    class="hint"
-                    class:warn-text={newLinkStatus.level !== 'ok'}
-                    class:ok-text={newLinkStatus.level === 'ok'}
-                  >
-                    {t(newLinkStatus.msgKey)}
-                  </div>
-                {/if}
-                <div class="btn-row">
-                  <button
-                    class="small"
-                    disabled={!newLinkUrl.trim() || newLinkStatus?.level === 'bad'}
-                    title={t('verifyTitleAttr')}
-                    onclick={() => verifyLink(newLinkUrl.trim())}
-                  >
-                    {t('verifyOpen')}
-                  </button>
-                  <button class="small primary" disabled={!newLinkUrl.trim()} onclick={addLink}>{t('add')}</button>
-                </div>
-              </div>
-            {/if}
-            {#if linkHint}
-              <div class="hint warn-text">{linkHint}</div>
-            {/if}
-
-            <div class="divider"></div>
-
-            <!-- 自訂 OAuth Client ID：已連線後想換 client／Google Cloud 專案時使用 -->
-            <div class="sub-title">
-              {t('customClientIdTitle')}
-              <span class="info" title={t('customClientIdHint')}>?</span>
-            </div>
-            {#if driveStatus?.hasCustomId}
-              <div class="id-row">
-                <span class="hint">{t('clientIdSaved', driveStatus.customTail ?? '')}</span>
-                <button class="mini danger" title={t('removeTitle')} disabled={busy} onclick={clearClientId}>✕</button>
-              </div>
-            {:else}
-              <input
-                class="text"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder={t('clientIdPh')}
-                bind:value={clientIdInput}
-              />
-              <div class="btn-row">
-                <button class="small primary" disabled={busy || !clientIdInput.trim()} onclick={saveClientId}>
-                  {t('save')}
-                </button>
-              </div>
-            {/if}
-          </div>
-        </details>
+    <!-- 儲存位置資訊（需求 1）＋重新連線圖示（需求 9） -->
+    <div class="save-loc">
+      <p class="save-loc-text">
+        {t('saveLocationPrefix')}<span class="dest-name">{destName}</span>{destTail}
+      </p>
+      {#if relinking}
+        <span class="relink-spin" aria-hidden="true"></span>
+      {:else if showRelink}
+        <button
+          class="relink-btn"
+          title={`${t('reconnectBtn')}｜${t('relinkHint')}`}
+          aria-label={t('reconnectBtn')}
+          onclick={relinkDrive}
+        >
+          <svg width="15" height="15" viewBox="0 0 9.8 11.22"><use href="#cap-relink"></use></svg>
+        </button>
       {/if}
     </div>
-  </details>
+    {#if (queueInfo?.pendingUploads ?? 0) > 0}
+      <div class="pending-note">{t('pendingUploads', queueInfo?.pendingUploads ?? 0)}</div>
+    {/if}
 
-  <!-- 進階設定（收合） -->
-  <details class="card collapse">
-    <summary><span class="sum-title">{t('advancedTitle')}</span><span class="chev">▾</span></summary>
-    <div class="collapse-body">
-      <div class="grid">
-        <label>
-          {t('resolutionLabel')}
-          <select disabled={!canEditConfig} value={resolutionValue} onchange={(e) => setResolution(e.currentTarget.value)}>
-            <option value="1280x720">720p</option>
-            <option value="1920x1080">1080p</option>
-            <option value="2560x1440">1440p</option>
-          </select>
-        </label>
-        <label>
-          {t('fpsLabel')}
-          <select disabled={!canEditConfig} bind:value={settings.recording.frameRate} onchange={scheduleSave}>
-            <option value={30}>30</option>
-            <option value={60}>60</option>
-          </select>
-        </label>
-        <label>
-          {t('videoBitrateLabel')}
-          <select disabled={!canEditConfig} bind:value={settings.recording.videoBitsPerSecond} onchange={scheduleSave}>
-            <option value={1_000_000}>1 Mbps</option>
-            <option value={2_000_000}>2 Mbps</option>
-            <option value={4_000_000}>4 Mbps</option>
-            <option value={8_000_000}>8 Mbps</option>
-            <option value={12_000_000}>12 Mbps</option>
-            <option value={16_000_000}>16 Mbps</option>
-          </select>
-        </label>
-        <label>
-          {t('audioBitrateLabel')}
-          <select disabled={!canEditConfig} bind:value={settings.recording.audioBitsPerSecond} onchange={scheduleSave}>
-            <option value={128_000}>128 kbps</option>
-            <option value={192_000}>192 kbps</option>
-            <option value={256_000}>256 kbps</option>
-          </select>
-        </label>
-        <label>
-          {t('formatLabel')}
-          <select disabled={!canEditConfig} bind:value={settings.recording.format} onchange={scheduleSave}>
-            {#each FORMAT_OPTIONS as opt (opt.value)}
-              <option value={opt.value} disabled={!formatSupport[opt.value]}>
-                {t(opt.labelKey)}{formatSupport[opt.value] ? '' : t('fmtUnsupported')}
-              </option>
-            {/each}
-          </select>
-        </label>
-        <label>
-          {t('countdownLabel')}
-          <select disabled={!canEditConfig} bind:value={settings.recording.countdownSec} onchange={scheduleSave}>
-            <option value={0}>{t('countdownOff')}</option>
-            <option value={3}>{t('sec3')}</option>
-            <option value={5}>{t('sec5')}</option>
-          </select>
-        </label>
-        <label class="checkbox-cell">
-          <span>&nbsp;</span>
-          <span class="toggle sub no-margin">
+    <!-- 音訊：開關在上、音量緊接在下（需求 10）。vis：卡內有 tooltip，不能裁切 -->
+    <section class="card vis">
+      <div class="card-head">
+        <span class="card-title">{t('audioTitle')}</span>
+        {@render help(`${t('audioTipTab')}\n${t('audioTipMic')}`, 'left')}
+      </div>
+
+      <div class="audio-group">
+        <div class="audio-row" class:locked={isRecordingPhase}>
+          <label class="toggle">
             <input
               type="checkbox"
-              bind:checked={settings.recording.askWhereToSave}
+              bind:checked={settings.recording.tabAudio.enabled}
               disabled={!canEditConfig}
               onchange={scheduleSave}
             />
-            {t('askWhereToSave')}
-          </span>
-        </label>
+            <span class="box"><svg class="tick" width="11" height="11"><use href="#cap-check"></use></svg></span>
+            {t('tabAudioLabel')}
+          </label>
+          <svg
+            class="src-icon"
+            class:live={tabLive}
+            class:off={!settings.recording.tabAudio.enabled}
+            class:rec={isRecordingPhase && settings.recording.tabAudio.enabled}
+            width="16"
+            height="16"
+          ><use href="#cap-volume"></use></svg>
+        </div>
+        <div class="vol-row" class:muted-block={!settings.recording.tabAudio.enabled}>
+          <input
+            class="slider"
+            type="range"
+            min="0"
+            max="2"
+            step="0.05"
+            value={settings.recording.tabAudio.gain}
+            disabled={!settings.recording.tabAudio.enabled}
+            aria-label={t('tabAudioLabel')}
+            oninput={(e) => onGainInput('tab', Number(e.currentTarget.value))}
+          />
+          <span class="gain-val">{Math.round(settings.recording.tabAudio.gain * 100)}%</span>
+        </div>
       </div>
 
-      <div class="divider"></div>
-      <div class="hint">
-        {t('estSize', estTypicalGbPerHour.toFixed(1), estCapGbPerHour.toFixed(1))}
-        <span class="info" title={t('shortcutsHint')}>?</span>
+      <div class="audio-group">
+        <div class="audio-row" class:locked={isRecordingPhase}>
+          <label class="toggle">
+            <input
+              type="checkbox"
+              bind:checked={settings.recording.mic.enabled}
+              disabled={!canEditConfig}
+              onchange={scheduleSave}
+            />
+            <span class="box"><svg class="tick" width="11" height="11"><use href="#cap-check"></use></svg></span>
+            {t('micLabel')}
+          </label>
+          <svg
+            class="src-icon"
+            class:live={micLive}
+            class:off={!settings.recording.mic.enabled}
+            class:rec={isRecordingPhase && settings.recording.mic.enabled}
+            width="16"
+            height="16"
+          ><use href="#cap-mic"></use></svg>
+        </div>
+        <div class="vol-row" class:muted-block={!settings.recording.mic.enabled}>
+          <input
+            class="slider"
+            type="range"
+            min="0"
+            max="2"
+            step="0.05"
+            value={settings.recording.mic.gain}
+            disabled={!settings.recording.mic.enabled}
+            aria-label={t('micLabel')}
+            oninput={(e) => onGainInput('mic', Number(e.currentTarget.value))}
+          />
+          <span class="gain-val">{Math.round(settings.recording.mic.gain * 100)}%</span>
+        </div>
+        {#if settings.recording.mic.enabled && !micGranted}
+          <div class="grant-row">
+            <button class="btn outline sm" onclick={requestMicPermission}>{t('grantMic')}</button>
+          </div>
+        {/if}
       </div>
-    </div>
-  </details>
+    </section>
 
-  <!-- 會議錄影提醒（收合） -->
-  <details class="card collapse">
-    <summary><span class="sum-title">{t('promptTitle')}</span><span class="chev">▾</span></summary>
-    <div class="collapse-body">
-      <label class="toggle">
-        <input type="checkbox" bind:checked={settings.meetingPrompt.enabled} onchange={scheduleSave} />
-        {t('promptEnable')}
-        <span class="info" title={t('promptHint')}>?</span>
-      </label>
-      {#if settings.meetingPrompt.enabled}
-        <textarea
-          class="patterns"
-          rows="4"
-          spellcheck="false"
-          placeholder={t('patternsPh')}
-          value={patternsText}
-          onchange={(e) => onPatternsChange(e.currentTarget.value)}
-        ></textarea>
+    <!-- 最近錄製 -->
+    <div class="recent">
+      <button class="recent-toggle" onclick={() => (recentOpen = !recentOpen)} aria-expanded={recentOpen}>
+        <span class="card-title">{t('recentTitle')}</span>
+        <span class="chev" class:open={recentOpen} aria-hidden="true">
+          <svg class="ico thick" width="14" height="14"><use href="#cap-chevron"></use></svg>
+        </span>
+      </button>
+      {#if recentOpen}
+        <div class="recent-list">
+          {#if recent.length === 0}
+            <div class="hint">{t('noRecent')}</div>
+          {:else}
+            {#each recent as r (r.at + r.fileName)}
+              <div class="recent-item">
+                <button class="recent-name" title={r.fileName} onclick={() => openRecent(r)}>{r.fileName}</button>
+                <span class="recent-meta">{recentMeta(r)}</span>
+              </div>
+            {/each}
+            <p class="hint">{t('recentHint', MAX_RECENT)}</p>
+          {/if}
+        </div>
       {/if}
     </div>
-  </details>
+  {:else}
+    <!-- ═══════════ 設定頁 ═══════════ -->
+    <header class="app-header">
+      <button class="icon-btn" title={t('backBtn')} aria-label={t('backBtn')} onclick={() => (view = 'main')}>
+        <svg class="ico" width="16" height="16"><use href="#cap-arrow-left"></use></svg>
+      </button>
+      <h1>{t('settingsTitle')}</h1>
+      <span class="spacer"></span>
+      {#if isRecordingPhase}
+        <span class="rec-badge" title={t('badgeRec')}>
+          <svg role="img" aria-label="REC" viewBox="0 0 52.6 22.42"><g><rect fill="none" stroke="currentColor" stroke-width="1.36" x=".68" y=".68" width="51.25" height="21.06" rx="10.53" ry="10.53"></rect><path fill="currentColor" d="M9.65,16.18V6.28c0-.19.09-.28.27-.28h3.26c2.7,0,3.87.7,3.87,2.98,0,1.38-.8,2.38-1.94,2.73-.13.03-.19.06-.19.14,0,.05.02.08.08.17l2.49,3.96c.13.19.14.25.14.33s-.06.14-.19.14h-2.07c-.17,0-.3-.06-.38-.2l-2.27-3.9c-.08-.13-.13-.17-.3-.17h-.33c-.11,0-.16.05-.16.16v3.85c0,.19-.09.27-.28.27h-1.74c-.17,0-.27-.08-.27-.27ZM12.88,10.62c1.08,0,1.79-.5,1.79-1.63s-.55-1.57-1.74-1.57h-.78c-.11,0-.17.06-.17.19v2.84c0,.13.06.17.17.17h.74Z"></path><path fill="currentColor" d="M19.41,16.18V6.28c0-.2.08-.28.27-.28h5.91c.2,0,.28.08.28.27v1.19c0,.19-.08.27-.28.27h-3.64c-.11,0-.17.05-.17.19v2.1c0,.13.06.19.17.19h2.9c.19,0,.27.08.27.25v1.19c0,.19-.08.27-.27.27h-2.9c-.11,0-.17.06-.17.19v2.43c0,.14.06.2.19.2h3.95c.2,0,.25.1.25.28v1.19c0,.17-.05.25-.25.25h-6.24c-.19,0-.27-.08-.27-.27Z"></path><path fill="currentColor" d="M27.49,11.4c0-3.54,1.86-5.62,5.56-5.62.8,0,1.6.16,2.24.39.34.13.41.22.41.5v1.21c0,.24-.05.31-.22.31-.25,0-1.07-.66-2.38-.66-1.93,0-3.17,1.25-3.17,3.78,0,2.26,1.1,3.59,3.17,3.59,1.49,0,2.1-.69,2.41-.69.14,0,.19.09.19.24v1.19c0,.31-.11.45-.56.64-.53.22-1.46.36-2.46.36-3.53,0-5.19-2.07-5.19-5.23Z"></path><circle fill="currentColor" cx="41.93" cy="11.51" r="2.36"></circle></g></svg>
+        </span>
+      {/if}
+    </header>
+
+    {#if uiError}
+      <div class="banner error">
+        <span>{uiError}</span>
+        <button class="link" onclick={dismissError}>{t('gotIt')}</button>
+      </div>
+    {/if}
+
+    <!-- 第一層設定（需求 3）：儲存位置／麥克風裝置／主題／語言，統一下拉式選單 -->
+    <div class="prefs">
+      <div class="field">
+        <p class="field-label">
+          {t('storageLocationLabel')}
+          {@render help(t('storageLocationHint'), 'left')}
+        </p>
+        <!-- 錄影中鎖定：存檔目的地是在 finalize 當下才讀設定的，
+             中途改掉會讓這支錄影跑到使用者沒預期的地方 -->
+        {@render dropdown(
+          'loc',
+          locLabel,
+          locOptions,
+          (v) => void applyArchiveDest(v as ArchiveDest),
+          !canEditConfig,
+        )}
+        <!-- 需求 4：依所選位置顯示對應的儲存路徑資訊；未連線時先擋下 -->
+        {#if !destConnected}
+          <p class="notice">{t('locNotice', destName)}</p>
+        {:else}
+          <p class="path-info">{destPath}</p>
+        {/if}
+      </div>
+
+      <div class="field">
+        <p class="field-label">
+          {t('micDeviceLabel')}
+          {@render help(t('micDeviceHint'), 'left')}
+        </p>
+        {#if micGranted}
+          {@render dropdown(
+            'device',
+            micLabelNow,
+            micOptions,
+            (v) => {
+              settings.recording.mic.deviceId = v || null;
+              scheduleSave();
+            },
+            !canEditConfig,
+          )}
+        {:else}
+          <button class="btn outline sm" onclick={requestMicPermission}>{t('grantMic')}</button>
+        {/if}
+      </div>
+
+      <div class="field">
+        <p class="field-label">
+          {t('themeLabel')}
+          {@render help(t('themeHint'), 'left')}
+        </p>
+        {@render dropdown(
+          'theme',
+          themeLabelNow,
+          themeOptions,
+          (v) => {
+            settings.ui.theme = v as ThemeId;
+            scheduleSave();
+          },
+          false,
+        )}
+      </div>
+
+      <div class="field">
+        <p class="field-label">
+          {t('languageLabel')}
+          {@render help(t('languageHint'), 'left')}
+        </p>
+        {@render dropdown(
+          'lang',
+          langLabelNow,
+          langOptions,
+          (v) => {
+            settings.ui.language = v;
+            setLocale(v);
+            localeRev++;
+            scheduleSave();
+          },
+          false,
+        )}
+      </div>
+    </div>
+
+    <!-- 連線設定（Google Drive / AI Desktop 分頁；client 參數兩邊共用） -->
+    <section class="card accordion vis">
+      <button class="acc-head" onclick={() => toggleSection('conn')}>
+        <span class="acc-title">{t('connTitle')}</span>
+        <span class="chev" class:open={openSection === 'conn'} aria-hidden="true">
+          <svg class="ico thick" width="14" height="14"><use href="#cap-chevron"></use></svg>
+        </span>
+      </button>
+      {#if openSection === 'conn'}
+        <div class="acc-body">
+          <div class="conn-tabs" role="tablist">
+            <button
+              class="conn-tab"
+              class:active={connTab === 'drive'}
+              role="tab"
+              aria-selected={connTab === 'drive'}
+              onclick={() => switchConnTab('drive')}
+            >Google Drive</button>
+            <button
+              class="conn-tab"
+              class:active={connTab === 'ai'}
+              role="tab"
+              aria-selected={connTab === 'ai'}
+              onclick={() => switchConnTab('ai')}
+            >AI Desktop</button>
+          </div>
+
+          <!-- 需求 5：分頁下方顯示該目標的連線狀態 -->
+          <div class="pill-row">
+            <span class="conn-pill" class:on={connTargetOk}>
+              <span class="pill-dot"></span>
+              {connTargetOk ? t('connPillOn', connTargetName) : t('connPillOff', connTargetName)}
+            </span>
+          </div>
+
+          {#if connTab === 'drive'}
+            <div class="field">
+              <p class="field-label">
+                Client ID
+                {@render help(t('customClientIdHint'), 'right')}
+              </p>
+              <div class="cred-row">
+                {#if driveStatus?.hasCustomId}
+                  <span class="saved-chip">
+                    <svg class="ok-tick" width="14" height="14"><use href="#cap-check"></use></svg>
+                    <span class="ellip">{t('clientIdSavedShort', driveStatus.customTail ?? '')}</span>
+                  </span>
+                  <button class="btn ghost sm" disabled={busy} onclick={clearClientId}>{t('disconnectBtn')}</button>
+                {:else if driveConnected}
+                  <span class="saved-chip">
+                    <svg class="ok-tick" width="14" height="14"><use href="#cap-check"></use></svg>
+                    <span class="ellip">{driveStatus?.email ?? t('connectedShort')}</span>
+                  </span>
+                {:else}
+                  <input
+                    class="text"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="xxxxxxxx.apps.googleusercontent.com"
+                    bind:value={clientIdInput}
+                    disabled={busy}
+                  />
+                  <button
+                    class="btn outline sm"
+                    disabled={busy || !(clientIdInput.trim() || driveStatus?.configured)}
+                    onclick={saveClientIdAndConnect}
+                  >{t('connectShort')}</button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="field">
+              <p class="field-label">
+                Client Secret (Optional)
+                {@render help(t('clientSecretHint'), 'right')}
+              </p>
+              <div class="cred-row" class:step-locked={!driveConnected} title={!driveConnected ? t('needClientIdFirst') : ''}>
+                {#if driveStatus?.hasCustomSecret}
+                  <span class="saved-chip">
+                    <svg class="ok-tick" width="14" height="14"><use href="#cap-check"></use></svg>
+                    <span class="ellip">
+                      {driveStatus.hasRefreshToken ? t('longAuthActive') : t('clientSecretSaved')}
+                    </span>
+                  </span>
+                  <button class="btn ghost sm" disabled={busy} onclick={clearClientSecret}>{t('deauthorizeBtn')}</button>
+                {:else}
+                  <input
+                    class="text"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="••••••••••••"
+                    bind:value={clientSecretInput}
+                    disabled={busy || !driveConnected}
+                  />
+                  <button
+                    class="btn outline sm"
+                    disabled={busy || !driveConnected || !clientSecretInput.trim()}
+                    onclick={saveClientSecretAndAuthorize}
+                  >{t('authorizeBtn')}</button>
+                {/if}
+              </div>
+            </div>
+
+            {#if driveConnected}
+              <!-- 需求 6：連線後出現歸檔資料夾；此設定＝「儲存位置」下方顯示的路徑 -->
+              <div class="field">
+                <p class="field-label">
+                  {t('archiveFolderLabel')}
+                  {@render help(t('aiDesktopScopedInfo'), 'right')}
+                  {#if folderListLoading}<span class="mini-spin" aria-hidden="true"></span>{/if}
+                </p>
+                {@render dropdown('archfolder', driveFolderLabel, driveFolderOptions, onPickDriveFolder, false)}
+                <div class="cred-row">
+                  <input
+                    class="text pill-input"
+                    placeholder={t('newFolderPh')}
+                    bind:value={newFolderName}
+                    disabled={creatingFolder}
+                    onkeydown={(e) => e.key === 'Enter' && createFolder()}
+                  />
+                  <button class="btn outline sm" disabled={creatingFolder || !newFolderName.trim()} onclick={createFolder}>
+                    {creatingFolder ? t('aiDesktopCreating') : t('createBtn')}
+                  </button>
+                </div>
+              </div>
+            {/if}
+            {#if folderListError}
+              <p class="notice">{folderListError}</p>
+            {/if}
+          {:else if !driveConnected}
+            <!-- 需求 7：Drive 未連線時不能設定 AI Desktop -->
+            <p class="notice">{t('aiNeedsDrive')}</p>
+          {:else}
+            <div class="field">
+              <p class="field-label">
+                {t('aiUrlLabel')}
+                {@render help(t('aiDesktopInfo'), 'right')}
+              </p>
+              <div class="cred-row">
+                {#if aiLinked}
+                  <span class="saved-chip">
+                    <svg class="ok-tick" width="14" height="14"><use href="#cap-check"></use></svg>
+                    <span class="ellip">{t('connectedToUrl', settings.archive.aiDesktop.baseUrl)}</span>
+                  </span>
+                  <button class="btn ghost sm" onclick={disconnectAiDesktop}>{t('disconnectBtn')}</button>
+                {:else}
+                  <input
+                    class="text"
+                    type="text"
+                    placeholder="http://localhost:3000"
+                    bind:value={aiUrlInput}
+                    disabled={aiBusy}
+                    onkeydown={(e) => e.key === 'Enter' && connectAiDesktop()}
+                  />
+                  <button class="btn outline sm" disabled={aiBusy || !aiUrlInput.trim()} onclick={connectAiDesktop}>
+                    {#if aiBusy}<span class="mini-spin" aria-hidden="true"></span>{t('connectingShort')}{:else}{t('connectShort')}{/if}
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            {#if aiLinked}
+              <!-- 需求 8：AI Desktop 連線後出現歸檔資料夾；同樣對應「儲存位置」資訊 -->
+              <div class="field">
+                <p class="field-label">
+                  {t('archiveFolderLabel')}
+                  {@render help(t('aiDesktopScopedInfo'), 'right')}
+                  {#if folderListLoading || creatingFolder}
+                    <span class="link-progress"><span class="mini-spin"></span>{t('linkingShort')}</span>
+                  {/if}
+                </p>
+                {@render dropdown('aiarch', aiFolderLabel, aiFolderOptions, onPickAiFolder, false)}
+                <div class="cred-row">
+                  <input
+                    class="text pill-input"
+                    placeholder={t('newFolderPh')}
+                    bind:value={newFolderName}
+                    disabled={creatingFolder}
+                    onkeydown={(e) => e.key === 'Enter' && createFolder()}
+                  />
+                  <button class="btn outline sm" disabled={creatingFolder || !newFolderName.trim()} onclick={createFolder}>
+                    {creatingFolder ? t('aiDesktopCreating') : t('createBtn')}
+                  </button>
+                </div>
+              </div>
+            {/if}
+            {#if aiError || folderListError}
+              <p class="notice">{aiError ?? folderListError}</p>
+            {/if}
+          {/if}
+        </div>
+      {/if}
+    </section>
+
+    <!-- 會議錄影提醒 -->
+    <section class="card accordion vis">
+      <button class="acc-head" onclick={() => toggleSection('prompt')}>
+        <span class="acc-title">{t('promptTitle')}</span>
+        <span class="chev" class:open={openSection === 'prompt'} aria-hidden="true">
+          <svg class="ico thick" width="14" height="14"><use href="#cap-chevron"></use></svg>
+        </span>
+      </button>
+      {#if openSection === 'prompt'}
+        <div class="acc-body">
+          <label class="toggle">
+            <input type="checkbox" bind:checked={settings.meetingPrompt.enabled} onchange={scheduleSave} />
+            <span class="box"><svg class="tick" width="11" height="11"><use href="#cap-check"></use></svg></span>
+            {t('promptEnable')}
+            {@render help(t('promptHint'), 'right')}
+          </label>
+          <textarea
+            class="patterns"
+            rows="7"
+            spellcheck="false"
+            placeholder={t('patternsPh')}
+            disabled={!settings.meetingPrompt.enabled}
+            value={patternsText}
+            onchange={(e) => onPatternsChange(e.currentTarget.value)}
+          ></textarea>
+        </div>
+      {/if}
+    </section>
+
+    <!-- 錄製設定 -->
+    <section class="card accordion vis">
+      <button class="acc-head" onclick={() => toggleSection('rec')}>
+        <span class="acc-title">{t('advancedTitle')}</span>
+        <span class="chev" class:open={openSection === 'rec'} aria-hidden="true">
+          <svg class="ico thick" width="14" height="14"><use href="#cap-chevron"></use></svg>
+        </span>
+      </button>
+      {#if openSection === 'rec'}
+        <div class="acc-body">
+          <div class="field">
+            <p class="field-label">
+              {t('qualityLabel')}
+              {@render help(t('qualityHint'), 'right')}
+            </p>
+            {@render dropdown(
+              'quality',
+              t(QUALITY_LABEL[quality]),
+              qualityOptions,
+              (v) => setQuality(v as QualityId),
+              !canEditConfig,
+            )}
+          </div>
+          <div class="field">
+            <p class="field-label">
+              {t('formatLabel')}
+              {@render help(t('formatHint'), 'right')}
+            </p>
+            {@render dropdown(
+              'fmt',
+              formatLabelNow,
+              formatOptions,
+              (v) => {
+                settings.recording.format = v as RecordingFormat;
+                scheduleSave();
+              },
+              !canEditConfig,
+            )}
+          </div>
+          <p class="hint">{t('shortcutsHint')}</p>
+        </div>
+      {/if}
+    </section>
+  {/if}
+  </svelte:boundary>
+
+  {#if toast}
+    <!-- 需求 2：存檔完成改用 toast，2.4 秒後自動消失 -->
+    <div class="toast-wrap">
+      <div class="toast">
+        <svg class="ok-tick" width="15" height="15"><use href="#cap-check"></use></svg>
+        <span>{toast}</span>
+      </div>
+    </div>
   {/if}
 </main>
+
+{#snippet help(text: string, align: 'left' | 'right')}
+  <!-- 說明用的資訊點。做成 <button> 而非 <span>：滑鼠 hover 與鍵盤 focus
+       都看得到說明，螢幕閱讀器也讀得到 aria-label。它不執行任何動作，
+       所以吃掉 click（在 <label> 裡才不會順手切到旁邊的勾選框）。 -->
+  <button
+    type="button"
+    class="tip"
+    class:right={align === 'right'}
+    aria-label={text}
+    onclick={(e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    }}
+  >
+    <svg class="info" width="12" height="12" aria-hidden="true"><use href="#cap-info"></use></svg>
+    <span class="tip-body">{text}</span>
+  </button>
+{/snippet}
+
+{#snippet dropdown(id: string, label: string, options: DdOption[], pick: (v: string) => void, disabled: boolean)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="dd" onclick={(e) => e.stopPropagation()} onkeydown={(e) => onDropdownKey(e, id)}>
+    <button
+      class="dd-btn"
+      class:disabled
+      {disabled}
+      aria-haspopup="listbox"
+      aria-expanded={openMenu === id}
+      onclick={() => toggleMenu(id)}
+    >
+      {label}
+    </button>
+    <span class="dd-chev" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10l6 5 6-5"></path></svg>
+    </span>
+    {#if openMenu === id}
+      <div class="dd-menu" role="listbox">
+        {#each options as o (o.value)}
+          <button
+            class="dd-item"
+            class:off={o.disabled}
+            role="option"
+            aria-selected={o.label === label}
+            disabled={o.disabled}
+            onclick={() => { openMenu = ''; if (!o.disabled) pick(o.value); }}
+          >
+            <span class="dd-item-name">{o.label}</span>{#if o.hint}<span class="dd-item-hint">{o.hint}</span>{/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </div>
+{/snippet}
 
 <style>
   :global(body) {
     margin: 0;
-    font-family: 'Segoe UI', 'Noto Sans TC', system-ui, sans-serif;
-    background: var(--bg);
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans TC', 'PingFang TC',
+      'Microsoft JhengHei', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    background: var(--bg, #fff);
   }
-  main {
-    --bg: #18181c;
-    --card: #232329;
-    --card-inset: #1d1d22;
-    --border: #32323a;
-    --text: #e7e7ec;
-    --text-dim: #9a9aa4;
-    --text-faint: #71717a;
-    --accent: #e53935;
-    --accent-hover: #ef5350;
-    --capy: #b08968;
-    --ok: #a5d6a7;
-    --warn: #ffcc80;
-    --btn: #34343c;
-    --btn-hover: #3d3d46;
-    --hover: #28282f;
-    --chev-bg: #2b2b33;
-    --err-bg: #3a1f22;
-    --err-fg: #ff8a80;
-    --okb-bg: #1e2f22;
-    --warnb-bg: #332a1a;
-    --danger-bg: #4a2326;
-    --radius: 10px;
-    --radius-sm: 7px;
 
-    width: 380px;
-    padding: 12px 14px 14px;
+  /* ═══════ Design tokens（依設計稿 Capyture Popup 的 DS token） ═══════ */
+  main {
+    --bg: #ffffff;
+    --fg: #27272a;
+    --muted: #e4e4e7;
+    --muted-hover: #f4f4f5;
+    --muted-fg: #71717a;
+    --border: #e4e4e7;
+    --secondary: #fafafa;
+    --secondary-hover: #e4e4e7;
+    --placeholder: #d4d4d8;
+    --primary: #ff3131;
+    --primary-hover: #ca0b0b;
+    --primary-subtle: #ffdfdf;
+    --primary-fg: #ffffff;
+    --menu-hover: #ffdfdf;
+    --success: #3fa55c;
+    --success-bg: #e7f5ec;
+    --success-fg: #1f7a3d;
+    --danger: #dc2626;
+    --warn: #b26a00;
+    --warn-bg: #fdf3e0;
+    --err-bg: #fdebea;
+    --err-fg: #c62828;
+    --disabled: #f4f4f5;
+    --disabled-fg: #a1a1aa;
+    --disabled-border: #e4e4e7;
+    --field-off-bg: #fafafa;
+    --field-off-fg: #52525b;
+    --gray-400: #a1a1aa;
+    --icon-info: #71717a;
+    --radius-sm: 6px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-full: 9999px;
+
+    position: relative;
+    width: 400px;
+    padding: 16px 16px 16px;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    color: var(--text);
+    gap: 12px;
+    color: var(--fg);
     background: var(--bg);
+    font-size: 14px;
   }
 
-  /* ---------- 主題 ---------- */
-  main[data-theme='capy'] {
-    --bg: #f6ecdd;
-    --card: #fffaf1;
-    --card-inset: #f6eede;
-    --border: #e7d6bd;
-    --text: #4a3b30;
-    --text-dim: #8a7461;
-    --text-faint: #ab9682;
-    --accent: #e8826b;
-    --accent-hover: #ef987f;
-    --capy: #b08968;
-    --btn: #efe2cd;
-    --btn-hover: #e8d8bf;
-    --hover: #f2e7d3;
-    --chev-bg: #eee0c9;
-    --err-bg: #fcebe7;
-    --err-fg: #c0564a;
-    --okb-bg: #ebf3e4;
-    --ok: #5d8a4e;
-    --warnb-bg: #f9efd8;
-    --warn: #a87b2d;
-    --danger-bg: #f7e0da;
-    --radius: 14px;
-    --radius-sm: 10px;
-  }
-  main[data-theme='light'] {
-    --bg: #f4f4f6;
-    --card: #ffffff;
-    --card-inset: #f0f0f3;
-    --border: #dcdce2;
-    --text: #26262b;
-    --text-dim: #5f5f6a;
-    --text-faint: #8d8d98;
-    --capy: #b08968;
-    --btn: #e8e8ec;
-    --btn-hover: #dedee4;
-    --hover: #ececf0;
-    --chev-bg: #e4e4e9;
-    --err-bg: #fdebea;
-    --err-fg: #c62828;
-    --okb-bg: #e8f4e9;
-    --ok: #2e7d32;
-    --warnb-bg: #fdf3e0;
-    --warn: #b26a00;
-    --danger-bg: #fbe2e0;
-  }
-  main[data-theme='ocean'] {
-    --bg: #101723;
-    --card: #18222f;
-    --card-inset: #131c28;
-    --border: #2a3a4d;
-    --text: #e3ecf5;
-    --text-dim: #93a7bb;
-    --text-faint: #6b7f93;
-    --capy: #4aa3df;
-    --btn: #233242;
-    --btn-hover: #2c3e51;
-    --hover: #1d2937;
-    --chev-bg: #1f2d3c;
-  }
-  main[data-theme='forest'] {
-    --bg: #121a14;
-    --card: #1a241c;
-    --card-inset: #151f17;
-    --border: #2e4032;
-    --text: #e4eee6;
-    --text-dim: #9ab3a0;
-    --text-faint: #708c78;
-    --capy: #6cae7d;
-    --btn: #243528;
-    --btn-hover: #2d4131;
-    --hover: #1f2c21;
-    --chev-bg: #213024;
-  }
-  main[data-theme='sakura'] {
-    --bg: #faf2f4;
-    --card: #ffffff;
-    --card-inset: #f7e9ed;
-    --border: #ecd5dc;
-    --text: #3a2e33;
-    --text-dim: #7d6670;
-    --text-faint: #a48e98;
-    --accent: #e0507a;
-    --accent-hover: #e96e91;
-    --capy: #d98aa3;
-    --btn: #f3e2e7;
-    --btn-hover: #eed6dd;
-    --hover: #f5e7eb;
-    --chev-bg: #f0dde3;
-    --err-bg: #fdeaea;
-    --err-fg: #c62828;
-    --okb-bg: #eaf4ec;
-    --ok: #2e7d32;
-    --warnb-bg: #fbf1df;
-    --warn: #b26a00;
-    --danger-bg: #f9dfe3;
+  main[data-theme='dark'] {
+    --bg: #18181b;
+    --fg: #fafafa;
+    --muted: #3f3f46;
+    --muted-hover: #27272a;
+    --muted-fg: #a1a1aa;
+    --border: #3f3f46;
+    --secondary: #27272a;
+    --secondary-hover: #3f3f46;
+    --placeholder: #52525b;
+    --primary: #ff3131;
+    --primary-hover: #ff6262;
+    --primary-subtle: #4c0303;
+    --primary-fg: #ffffff;
+    --menu-hover: #4c0303;
+    --success: #4ade80;
+    --success-bg: #14321f;
+    --success-fg: #86efac;
+    --danger: #ff7577;
+    --warn: #ffcc80;
+    --warn-bg: #332a1a;
+    --err-bg: #3a1f22;
+    --err-fg: #ff8a80;
+    --disabled: #27272a;
+    --disabled-fg: #52525b;
+    --disabled-border: #3f3f46;
+    --field-off-bg: #27272a;
+    --field-off-fg: #d4d4d8;
+    --icon-info: #e4e4e7;
   }
 
-  header {
+  .ico {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .ico.thick {
+    stroke-width: 2.5;
+  }
+
+  /* ═══════ header ═══════ */
+  .app-header {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 0 2px;
+    min-height: 34px;
   }
-  .logo-img {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
+  .brand-logo {
+    height: 23px;
+    width: auto;
+    display: block;
+  }
+  .spacer {
+    flex: 1;
   }
   h1 {
-    font-size: 17px;
+    font-size: 16px;
     font-weight: 600;
     margin: 0;
-    flex: 1;
-    letter-spacing: 0.2px;
   }
-  .badge {
-    background: var(--accent);
-    color: #fff;
-    font-size: 13px;
-    font-weight: 700;
-    padding: 2px 9px;
-    border-radius: 10px;
-    animation: pulse 1.5s infinite;
+  .rec-badge {
+    display: flex;
+    align-items: center;
+    color: var(--primary);
+    animation: cap-blink 1.2s ease-in-out infinite;
   }
-  .badge.paused {
-    background: #fb8c00;
+  .rec-badge.paused {
     animation: none;
+    opacity: 0.5;
   }
-  @keyframes pulse {
+  .rec-badge svg {
+    height: 20px;
+    width: auto;
+    display: block;
+  }
+  @keyframes cap-blink {
+    0%,
+    100% {
+      opacity: 1;
+    }
     50% {
-      opacity: 0.55;
+      opacity: 0.25;
     }
   }
-
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .card.center {
-    align-items: center;
-  }
-  h2 {
-    font-size: 13px;
-    font-weight: 600;
-    margin: 0;
-    color: var(--text-dim);
-    text-transform: uppercase;
-    letter-spacing: 0.8px;
-  }
-  .sum-title {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text);
-    letter-spacing: 0.4px;
-  }
-  .divider {
-    height: 1px;
-    background: var(--border);
-    margin: 2px 0;
-  }
-
-  details.collapse {
-    display: block;
-    padding: 0;
-  }
-  details.collapse summary {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 12px 12px 14px;
-    cursor: pointer;
-    list-style: none;
-    user-select: none;
-    border-radius: var(--radius);
-    transition: background 0.12s ease;
-  }
-  details.collapse summary::-webkit-details-marker {
-    display: none;
-  }
-  details.collapse summary:hover {
-    background: var(--hover);
-  }
-  details.collapse summary:hover .chev {
-    color: var(--text);
-    border-color: var(--capy);
-  }
-  .chev {
+  .icon-btn {
     display: grid;
     place-items: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    background: var(--card-inset);
-    border: 1px solid var(--border);
-    color: var(--text-dim);
-    font-size: 15px;
-    line-height: 1;
-    transition:
-      transform 0.18s ease,
-      background 0.12s ease,
-      color 0.12s ease,
-      border-color 0.12s ease;
+    width: 32px;
+    height: 32px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-full);
+    background: none;
+    color: var(--fg);
+    cursor: pointer;
+    padding: 0;
+    transition: background 0.15s;
   }
-  details[open] .chev {
-    transform: rotate(180deg);
-    background: var(--capy);
-    border-color: var(--capy);
-    color: #fff;
-  }
-  details[open] summary {
-    border-radius: var(--radius) var(--radius) 0 0;
-  }
-  .collapse-body {
-    padding: 0 14px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+  .icon-btn:hover {
+    background: var(--secondary-hover);
   }
 
-  .banner {
-    border-radius: var(--radius-sm);
-    padding: 8px 10px;
-    font-size: 14px;
-    line-height: 1.55;
+  /* ═══════ 目前所在分頁 ═══════ */
+  .current-tab {
+    margin-top: -2px;
   }
-  .banner.error {
-    background: var(--err-bg);
-    color: var(--err-fg, #ff8a80);
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    align-items: center;
+  .block-label {
+    margin: 0 0 2px;
+    font-size: 12px;
+    color: var(--muted-fg);
   }
-  .banner.success {
-    background: var(--okb-bg);
-    color: var(--ok);
-  }
-  .banner.warn {
-    background: var(--warnb-bg);
-    color: var(--warn);
-  }
-  .banner-link {
+  .tab-title {
     display: block;
-    margin-top: 4px;
-    color: var(--ok);
-    font-weight: 600;
+    font-size: 14px;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ═══════ 錄製按鈕 / 錄製中 ═══════ */
+  .record-wrap {
+    display: flex;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid transparent;
+    font-size: 12px;
+    font-weight: 500;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .btn.primary {
+    background: var(--primary);
+    color: var(--primary-fg);
+  }
+  .btn.primary:hover:not(:disabled) {
+    background: var(--primary-hover);
+  }
+  .btn.outline {
+    background: var(--bg);
+    border-color: var(--border);
+    color: var(--fg);
+  }
+  .btn.outline:hover:not(:disabled) {
+    background: var(--secondary-hover);
+  }
+  .btn.ghost {
+    background: var(--secondary);
+    border-color: var(--border);
+    color: var(--fg);
+  }
+  .btn.ghost:hover:not(:disabled) {
+    background: var(--secondary-hover);
+  }
+  .btn.pill {
+    border-radius: var(--radius-full);
+  }
+  .btn.sm {
+    border-radius: var(--radius-full);
+    flex-shrink: 0;
+  }
+  .btn.md {
+    height: 40px;
+    padding: 0 16px;
+  }
+  .btn.grow {
+    flex: 1;
+  }
+  .btn.record {
+    width: 100%;
+    height: 44px;
+    font-size: 14px;
+  }
+  .btn:disabled {
+    background: var(--disabled);
+    border-color: var(--disabled-border);
+    color: var(--disabled-fg);
+    cursor: not-allowed;
+  }
+  .rec-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: var(--radius-full);
+    background: currentColor;
+    flex-shrink: 0;
+  }
+  .rec-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .stats {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+  /* 檔案大小與說明資訊點成一組靠右，計時器才不會被擠到中間 */
+  .stats-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .timer {
+    font-size: 30px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .size {
+    font-size: 12px;
+    color: var(--muted-fg);
+    padding-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .controls {
+    display: flex;
+    gap: 8px;
+  }
+  .chip {
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-size: 11px;
+    align-self: flex-start;
+  }
+  .saving-block {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 0;
+  }
+  .dim-text {
+    font-size: 13px;
+    color: var(--muted-fg);
+  }
+  .spinner {
+    width: 22px;
+    height: 22px;
+    border: 3px solid var(--muted);
+    border-top-color: var(--primary);
+    border-radius: 50%;
+    animation: cap-spin 0.9s linear infinite;
+  }
+  @keyframes cap-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .progress {
     width: 100%;
     height: 6px;
     border-radius: 3px;
-    background: var(--card-inset);
+    background: var(--muted);
     overflow: hidden;
   }
   .progress-fill {
     height: 100%;
-    background: #1e88e5;
+    background: var(--primary);
     border-radius: 3px;
     transition: width 0.3s ease;
+  }
+
+  /* ═══════ 儲存位置資訊 ═══════ */
+  .save-loc {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--muted-fg);
+  }
+  .save-loc-text {
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dest-name {
+    font-weight: 700;
+    color: var(--fg);
+  }
+  .relink-btn {
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    border: none;
+    background: none;
+    border-radius: var(--radius-full);
+    color: var(--muted-fg);
+    cursor: pointer;
+    padding: 0;
+    transition: background 0.15s, color 0.15s;
+  }
+  .relink-btn:hover {
+    background: var(--menu-hover);
+    color: var(--primary);
+  }
+  .relink-spin,
+  .mini-spin {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    border-radius: var(--radius-full);
+    border: 2px solid var(--border);
+    border-top-color: var(--primary);
+    animation: cap-spin 0.7s linear infinite;
+    display: inline-block;
+  }
+  .mini-spin {
+    width: 11px;
+    height: 11px;
+  }
+  .link-progress {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--muted-fg);
+  }
+  .pending-note {
+    margin-top: -8px;
+    font-size: 11px;
+    color: var(--warn);
+  }
+
+  /* ═══════ 卡片 ═══════ */
+  .card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .card.vis {
+    overflow: visible;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 12px 16px 2px;
+  }
+  .card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--muted-fg);
+  }
+  .acc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 16px;
+    height: 52px;
+    box-sizing: border-box;
+    border: none;
+    background: none;
+    cursor: pointer;
+    text-align: left;
+  }
+  .acc-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--fg);
+  }
+  .acc-body {
+    border-top: 1px solid var(--border);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .chev {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-full);
+    background: var(--primary-subtle);
+    color: var(--primary);
+    transition: background 0.15s, color 0.15s, transform 0.15s;
+  }
+  .chev.open {
+    background: var(--primary);
+    color: var(--primary-fg);
+    transform: rotate(180deg);
+  }
+
+  /* ═══════ 音訊 ═══════ */
+  .audio-group {
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .audio-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .audio-row.locked {
+    opacity: 0.5;
+    pointer-events: none;
+  }
+  .vol-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-left: 24px;
+  }
+  .vol-row.muted-block {
+    opacity: 0.45;
+    pointer-events: none;
+  }
+  .gain-val {
+    font-size: 12px;
+    color: var(--muted-fg);
+    width: 38px;
+    text-align: right;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .grant-row {
+    display: flex;
+  }
+  .slider {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    height: 3px;
+    border-radius: var(--radius-full);
+    background: var(--muted);
+    outline: none;
+    cursor: pointer;
+    margin: 6px 0;
+  }
+  .slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: var(--radius-full);
+    background: var(--primary);
+    cursor: pointer;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.15);
+  }
+  .slider:disabled::-webkit-slider-thumb {
+    background: var(--gray-400);
+  }
+  .src-icon {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+    color: var(--muted-fg);
+    transition: color 0.2s;
+  }
+  .src-icon.live {
+    color: var(--success);
+  }
+  .src-icon.off {
+    opacity: 0.35;
+  }
+  .src-icon.rec {
+    animation: cap-pulse 1.8s steps(1) infinite;
+  }
+  @keyframes cap-pulse {
+    0%,
+    40% {
+      color: var(--primary);
+    }
+    50%,
+    90% {
+      color: var(--gray-400);
+    }
+    100% {
+      color: var(--primary);
+    }
+  }
+
+  /* ═══════ 最近錄製 ═══════ */
+  .recent {
+    border-top: 1px solid var(--border);
+    padding-top: 4px;
+  }
+  .recent-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 12px 10px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    text-align: left;
+  }
+  .recent-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0 8px 8px 12px;
+  }
+  .recent-item {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .recent-name {
+    border: none;
+    background: none;
+    padding: 0;
+    font-family: inherit;
+    font-size: 14px;
+    color: var(--fg);
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-decoration: underline;
+    text-decoration-color: var(--border);
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+  .recent-name:hover {
+    color: var(--primary);
+    text-decoration-color: var(--primary);
+  }
+  .recent-meta {
+    font-size: 10px;
+    color: var(--muted-fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ═══════ 表單 ═══════ */
+  .prefs {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .field-label {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted-fg);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  input.text,
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    height: 32px;
+    padding: 0 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    font-size: 12px;
+    font-family: inherit;
+    color: var(--fg);
+    outline: none;
+  }
+  input.pill-input {
+    border-radius: var(--radius-full);
+  }
+  textarea {
+    height: auto;
+    padding: 12px;
+    resize: vertical;
+    line-height: 22px;
+    font-size: 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  input.text:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #ff6262;
+    outline-offset: 2px;
+  }
+  input.text::placeholder,
+  textarea::placeholder {
+    color: var(--placeholder);
+  }
+  input.text:disabled,
+  textarea:disabled {
+    background: var(--field-off-bg);
+    color: var(--field-off-fg);
+    cursor: not-allowed;
+  }
+  .cred-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .cred-row.step-locked {
+    opacity: 0.5;
+  }
+  .cred-row input.text {
+    flex: 1;
+    min-width: 0;
+  }
+  .saved-chip {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    box-sizing: border-box;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--field-off-bg);
+    border: 1px solid var(--disabled-border);
+    border-radius: var(--radius-md);
+    color: var(--field-off-fg);
+    font-size: 12px;
+  }
+  .ellip {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ok-tick {
+    flex-shrink: 0;
+    fill: none;
+    stroke: var(--success);
+    stroke-width: 2.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  /* checkbox 列 */
+  .toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    color: var(--fg);
+    cursor: pointer;
+    user-select: none;
+  }
+  .toggle input[type='checkbox'] {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .box {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    display: grid;
+    place-items: center;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .tick {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 3.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .toggle input:checked + .box {
+    background: var(--primary);
+    border-color: var(--primary);
+  }
+  .toggle input:checked + .box .tick {
+    stroke: var(--primary-fg);
+  }
+  .toggle input:disabled + .box {
+    background: var(--disabled);
+    border-color: var(--disabled-border);
+  }
+  .toggle input:disabled:checked + .box .tick {
+    stroke: var(--disabled-fg);
+  }
+  .toggle input:focus-visible + .box {
+    outline: 2px solid #ff6262;
+    outline-offset: 2px;
+  }
+
+  /* ═══════ 自繪下拉選單 ═══════ */
+  .dd {
+    position: relative;
+    width: 100%;
+  }
+  .dd-btn {
+    width: 100%;
+    height: 32px;
+    padding: 0 32px 0 12px;
+    box-sizing: border-box;
+    text-align: left;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-full);
+    font-size: 12px;
+    font-family: inherit;
+    color: var(--fg);
+    cursor: pointer;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    display: block;
+    line-height: 30px;
+  }
+  .dd-btn:focus-visible {
+    outline: 2px solid #ff6262;
+    outline-offset: 2px;
+  }
+  .dd-btn:disabled {
+    background: var(--disabled);
+    color: var(--disabled-fg);
+    cursor: not-allowed;
+  }
+  .dd-chev {
+    pointer-events: none;
+    position: absolute;
+    top: 0;
+    right: 0;
+    height: 32px;
+    width: 32px;
+    display: grid;
+    place-items: center;
+    color: var(--muted-fg);
+  }
+  .dd-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    z-index: 30;
+    max-height: 200px;
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.06);
+    padding: 4px 0;
+  }
+  .dd-item {
+    width: 100%;
+    display: block;
+    text-align: left;
+    border: none;
+    background: transparent;
+    padding: 8px 16px;
+    font-size: 12px;
+    font-family: inherit;
+    color: var(--fg);
+    cursor: pointer;
+    transition: background 0.12s;
+  }
+  .dd-item:hover:not(.off) {
+    background: var(--menu-hover);
+  }
+  .dd-item.off {
+    color: var(--disabled-fg);
+    cursor: not-allowed;
+  }
+  .dd-item-name {
+    font-weight: 600;
+  }
+  .dd-item-hint {
+    color: inherit;
+    opacity: 0.75;
+  }
+
+  /* ═══════ 連線設定 ═══════ */
+  .conn-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 3px;
+    background: var(--bg);
+    border: 1.5px solid var(--primary);
+    border-radius: var(--radius-full);
+  }
+  .conn-tab {
+    flex: 1;
+    height: 40px;
+    border: none;
+    border-radius: var(--radius-full);
+    background: transparent;
+    color: var(--muted-fg);
+    font-size: 14px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .conn-tab.active {
+    background: var(--primary);
+    color: var(--primary-fg);
+    font-weight: 500;
+  }
+  .pill-row {
+    display: flex;
+    justify-content: center;
+  }
+  .conn-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border-radius: var(--radius-full);
+    background: var(--muted);
+    color: var(--muted-fg);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .conn-pill.on {
+    background: var(--success-bg);
+    color: var(--success-fg);
+  }
+  .pill-dot {
+    width: 7px;
+    height: 7px;
+    flex-shrink: 0;
+    border-radius: var(--radius-full);
+    background: var(--gray-400);
+  }
+  .conn-pill.on .pill-dot {
+    background: var(--success);
+  }
+
+  /* ═══════ 提示／橫幅 ═══════ */
+  .banner {
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .banner.error {
+    background: var(--err-bg);
+    color: var(--err-fg);
+  }
+  .banner.warn {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  /* 帶「知道了」按鈕的單行橫幅。獨立修飾類而非掛在 .warn／.error 上——
+     .banner.warn 也給孤兒檔橫幅用，那個是多列區塊排版，不能被 flex 蓋掉。 */
+  .banner.dismissible {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    align-items: center;
+  }
+  .banner.dismissible .link {
+    color: inherit;
+    font-weight: 600;
+    flex-shrink: 0;
   }
   .orphan-row {
     display: flex;
@@ -2034,733 +2757,152 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-
-  .count {
-    font-size: 44px;
-    font-weight: 700;
-    color: var(--accent);
-    line-height: 1.1;
-  }
-  .tab-title {
-    font-size: 14px;
-    color: var(--text-dim);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .stats {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-  }
-  .timer {
-    font-size: 28px;
-    font-variant-numeric: tabular-nums;
-    font-weight: 600;
-  }
-  .size {
-    font-size: 15px;
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-  .controls {
-    display: flex;
-    gap: 8px;
-  }
-  .meta-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-  }
-
-  .inline-collapse summary {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 10px;
-    background: var(--card-inset);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    font-size: 14px;
-    color: var(--text-dim);
-    cursor: pointer;
-    list-style: none;
-    user-select: none;
-    transition:
-      color 0.12s ease,
-      border-color 0.12s ease;
-  }
-  .inline-collapse summary::-webkit-details-marker {
-    display: none;
-  }
-  .inline-collapse summary:hover {
-    color: var(--text);
-    border-color: var(--capy);
-  }
-  .inline-collapse summary:hover .chev-sm {
-    color: var(--text);
-  }
-  .chev-sm {
-    display: grid;
-    place-items: center;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: var(--chev-bg);
-    color: var(--text-dim);
-    font-size: 13px;
-    line-height: 1;
-    transition:
-      transform 0.18s ease,
-      background 0.12s ease,
-      color 0.12s ease;
-  }
-  .inline-collapse[open] .chev-sm {
-    transform: rotate(180deg);
-    background: var(--capy);
-    color: #fff;
-  }
-  .inline-collapse[open] summary {
-    color: var(--text);
-  }
-  .inline-body {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  button {
+  .link {
     border: none;
-    border-radius: var(--radius-sm);
-    padding: 9px 12px;
-    font-size: 15px;
-    font-family: inherit;
-    cursor: pointer;
-    background: var(--btn);
-    color: var(--text);
-    transition: background 0.12s ease;
-  }
-  button:hover:not(:disabled) {
-    background: var(--btn-hover);
-  }
-  button:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-  button.record {
-    background: var(--accent);
-    color: #fff;
-    font-weight: 600;
-    font-size: 16px;
-    padding: 11px 12px;
-  }
-  button.record:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
-  button.stop {
-    background: var(--accent);
-    color: #fff;
-    font-weight: 600;
-    flex: 1;
-  }
-  button.stop:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
-  button.small {
-    padding: 7px 10px;
-    font-size: 14px;
-  }
-  button.small.primary {
-    background: var(--accent);
-    color: #fff;
-  }
-  button.small.primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
-  button.secondary.small {
-    align-self: flex-start;
-  }
-  button.mini {
-    padding: 3px 9px;
-    font-size: 13px;
-  }
-  button.mini.danger {
-    background: var(--danger-bg);
-    color: var(--err-fg, #ff8a80);
-  }
-  button.link {
     background: none;
+    color: var(--muted-fg);
+    font-size: 12px;
+    cursor: pointer;
     padding: 0;
-    color: inherit;
-    text-decoration: underline;
-    font-size: 14px;
+    font-family: inherit;
   }
-  button.link:hover {
-    background: none;
-    opacity: 0.8;
-  }
-
-  .source {
-    background: var(--card-inset);
+  .mini {
     border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 11px;
     border-radius: var(--radius-sm);
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .source-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .gain-val {
-    font-size: 14px;
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-    min-width: 38px;
-    text-align: right;
-  }
-  .toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 15px;
-    white-space: nowrap;
+    padding: 3px 8px;
     cursor: pointer;
-  }
-  .toggle.sub {
-    font-size: 14px;
-    color: var(--text-dim);
-    margin-top: 2px;
-    white-space: normal;
-  }
-  .toggle.no-margin {
-    margin-top: 0;
-  }
-  input[type='checkbox'],
-  input[type='radio'] {
-    accent-color: var(--accent);
-    margin: 0;
     flex-shrink: 0;
   }
-  .slider {
-    width: 100%;
-    margin: 0;
-    accent-color: var(--accent);
-    height: 18px;
-  }
-  .slider:disabled {
-    opacity: 0.4;
-  }
-
-  .grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px 12px;
-  }
-  .grid label {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 13px;
-    color: var(--text-dim);
-    letter-spacing: 0.3px;
-  }
-  .checkbox-cell {
-    justify-content: flex-end;
-  }
-  select {
-    width: 100%;
-    box-sizing: border-box;
-    background: var(--card-inset);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 8px;
-    font-size: 14px;
-    font-family: inherit;
-  }
-  select:disabled {
-    opacity: 0.5;
-  }
-  select.full {
-    margin-top: 2px;
-  }
-
-  input.text {
-    box-sizing: border-box;
-    width: 100%;
-    background: var(--card-inset);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 8px;
-    font-size: 14px;
-    font-family: inherit;
-  }
-  input.text::placeholder {
-    color: var(--text-faint);
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 13px;
-    color: var(--text-dim);
-    letter-spacing: 0.3px;
-  }
-  .sub-title {
-    font-size: 13px;
-    color: var(--text-dim);
-    letter-spacing: 0.3px;
-  }
-  .links {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    max-height: 180px;
-    overflow-y: auto;
-  }
-  .link-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    background: var(--card-inset);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 8px;
-  }
-  .link-name {
-    flex: 1;
-    font-size: 14px;
-    color: var(--text);
-    text-decoration: none;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .link-name:hover {
-    text-decoration: underline;
-  }
-  .add-link {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .btn-row {
-    display: flex;
-    gap: 8px;
-    justify-content: flex-end;
-  }
-  .id-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .ok-dot,
-  .warn-dot {
-    font-size: 13px;
-    flex-shrink: 0;
-  }
-  .ok-dot {
-    color: var(--ok);
-  }
-  .warn-dot {
-    color: var(--warn);
-  }
-  .ok-text {
-    color: var(--ok);
-  }
-  .warn-text {
-    color: var(--warn);
-  }
-
-
-  textarea.patterns {
-    width: 100%;
-    box-sizing: border-box;
-    background: var(--card-inset);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 7px 9px;
-    font-size: 14px;
-    font-family: 'Consolas', monospace;
-    line-height: 1.6;
-    resize: vertical;
-  }
-
-  .chip {
-    font-size: 13px;
-    border-radius: 6px;
-    padding: 4px 8px;
-    width: fit-content;
-    background: var(--warnb-bg);
-    color: var(--warn);
+  .mini.danger {
+    color: var(--err-fg);
+    border-color: transparent;
+    background: none;
   }
   .hint {
-    font-size: 13px;
-    color: var(--text-faint);
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted-fg);
     line-height: 1.5;
   }
-  .dim {
-    color: var(--text-dim);
-    font-size: 15px;
-  }
-  .spinner {
-    width: 22px;
-    height: 22px;
-    border: 3px solid var(--border);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-  }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  /* ---------- 右上角圖示按鈕 ---------- */
-  .icon-btn {
-    display: grid;
-    place-items: center;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    border-radius: 50%;
-    background: var(--card-inset);
-    border: 1px solid var(--border);
-    color: var(--text-dim);
-    font-size: 16px;
-    line-height: 1;
-  }
-  .icon-btn:hover:not(:disabled) {
-    background: var(--hover);
-    color: var(--text);
-    border-color: var(--capy);
-  }
-
-  /* ---------- ⓘ hover 補充說明 ---------- */
-  .info {
-    display: inline-grid;
-    place-items: center;
-    width: 15px;
-    height: 15px;
-    border-radius: 50%;
-    background: var(--chev-bg);
-    border: 1px solid var(--border);
-    color: var(--text-faint);
+  .notice {
+    margin: 0;
     font-size: 12px;
-    font-weight: 700;
-    cursor: help;
-    flex-shrink: 0;
-    margin-left: 2px;
+    color: var(--danger);
+    line-height: 1.5;
+    padding-left: 12px;
   }
-  .info:hover {
-    color: var(--text);
-    border-color: var(--capy);
-  }
-  .sub-title .info {
-    vertical-align: -2px;
+  .path-info {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted-fg);
+    padding-left: 12px;
   }
 
-  /* ---------- 主題色票 ---------- */
-  .themes {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .theme-swatch {
-    width: 36px;
-    height: 36px;
-    padding: 0;
-    border-radius: 50%;
-    border: 2px solid var(--border);
-    display: grid;
-    place-items: center;
-    transition: border-color 0.12s ease, transform 0.12s ease;
-  }
-  .theme-swatch:hover {
-    transform: scale(1.08);
-    background: inherit;
-  }
-  .theme-swatch.active {
-    border-color: var(--capy);
-    box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--capy);
-  }
-  .theme-dot {
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-  }
-
-  /* ---------- 字體大小 ---------- */
-  .fs-row {
-    display: flex;
-    gap: 10px;
-    align-items: flex-end;
-  }
-  .fs-btn {
-    width: 40px;
-    height: 40px;
-    padding: 0;
-    display: grid;
-    place-items: center;
-    border-radius: 10px;
-    border: 2px solid var(--border);
-    background: var(--card-inset);
-    font-size: 15px;
-    font-weight: 600;
-  }
-  .fs-btn.fs-l {
-    font-size: 19px;
-  }
-  .fs-btn.fs-xl {
-    font-size: 23px;
-  }
-  .fs-btn.active {
-    border-color: var(--capy);
-    color: var(--capy);
-  }
-
-  /* ---------- 水豚主題可愛化 ---------- */
-  main[data-theme='capy'] {
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140' viewBox='0 0 140 140'%3E%3Cg fill='%23b08968' fill-opacity='0.10'%3E%3Cg transform='translate(34,34) rotate(-18)'%3E%3Cellipse cx='0' cy='9' rx='9' ry='7'/%3E%3Cellipse cx='-9' cy='-5' rx='4' ry='5.5'/%3E%3Cellipse cx='0' cy='-8' rx='4' ry='5.5'/%3E%3Cellipse cx='9' cy='-5' rx='4' ry='5.5'/%3E%3C/g%3E%3Cg transform='translate(104,100) rotate(14)'%3E%3Cellipse cx='0' cy='9' rx='9' ry='7'/%3E%3Cellipse cx='-9' cy='-5' rx='4' ry='5.5'/%3E%3Cellipse cx='0' cy='-8' rx='4' ry='5.5'/%3E%3Cellipse cx='9' cy='-5' rx='4' ry='5.5'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E");
-    background-size: 140px 140px;
-  }
-  /* 右下角偷看的水豚（亂入擔當） */
-  main[data-theme='capy']::after {
-    content: '';
-    position: fixed;
-    right: 10px;
-    bottom: -16px;
-    width: 54px;
-    height: 54px;
-    background: url('/icon/capy-head.png') center / contain no-repeat;
-    transform: rotate(-8deg);
-    pointer-events: none;
-    z-index: 50;
-    animation: capy-peek 3.2s ease-in-out infinite;
-  }
-  @keyframes capy-peek {
-    0%,
-    100% {
-      transform: rotate(-8deg) translateY(0);
-    }
-    50% {
-      transform: rotate(-5deg) translateY(-6px);
-    }
-  }
-  /* 滑桿：水豚頭當把手，拖音量＝拖著水豚走 */
-  main[data-theme='capy'] .slider {
-    appearance: none;
-    -webkit-appearance: none;
-    height: 24px;
-    background: transparent;
-  }
-  main[data-theme='capy'] .slider::-webkit-slider-runnable-track {
-    height: 6px;
-    border-radius: 3px;
-    background: #ead9c0;
-  }
-  main[data-theme='capy'] .slider::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    width: 24px;
-    height: 24px;
-    margin-top: -9px;
-    background: url('/icon/capy-head.png') center / contain no-repeat;
-    border: none;
-    cursor: grab;
-  }
-  main[data-theme='capy'] .slider::-webkit-slider-thumb:active {
-    cursor: grabbing;
-  }
-  main[data-theme='capy'] .slider:disabled::-webkit-slider-thumb {
-    filter: grayscale(0.7) opacity(0.6);
-  }
-  /* 轉圈圈 → 搖頭晃腦的水豚 */
-  main[data-theme='capy'] .spinner {
-    border: none;
-    border-radius: 0;
-    width: 30px;
-    height: 30px;
-    background: url('/icon/capy-head.png') center / contain no-repeat;
-    animation: capy-wiggle 0.9s ease-in-out infinite;
-  }
-  @keyframes capy-wiggle {
-    0%,
-    100% {
-      transform: rotate(-12deg);
-    }
-    50% {
-      transform: rotate(12deg);
-    }
-  }
-  /* 存檔成功：水豚慶祝 */
-  main[data-theme='capy'] .banner.success::before {
-    content: '🦫 ';
-  }
-  /* 倒數的小夥伴 */
-  main[data-theme='capy'] .count::after {
-    content: ' 🦫';
-    font-size: 0.55em;
-  }
-  /* 連結清單捲軸也走焦糖色 */
-  main[data-theme='capy'] .links::-webkit-scrollbar {
-    width: 6px;
-  }
-  main[data-theme='capy'] .links::-webkit-scrollbar-thumb {
-    background: var(--capy);
-    border-radius: 8px;
-  }
-  /* 進度條鋪上小爪印 */
-  main[data-theme='capy'] .progress {
-    height: 8px;
-    border-radius: 4px;
-  }
-  main[data-theme='capy'] .progress-fill {
-    background-color: var(--capy);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140' viewBox='0 0 140 140'%3E%3Cg fill='%23fffaf1' fill-opacity='0.35'%3E%3Cg transform='translate(34,34) rotate(-18)'%3E%3Cellipse cx='0' cy='9' rx='9' ry='7'/%3E%3Cellipse cx='-9' cy='-5' rx='4' ry='5.5'/%3E%3Cellipse cx='0' cy='-8' rx='4' ry='5.5'/%3E%3Cellipse cx='9' cy='-5' rx='4' ry='5.5'/%3E%3C/g%3E%3Cg transform='translate(104,100) rotate(14)'%3E%3Cellipse cx='0' cy='9' rx='9' ry='7'/%3E%3Cellipse cx='-9' cy='-5' rx='4' ry='5.5'/%3E%3Cellipse cx='0' cy='-8' rx='4' ry='5.5'/%3E%3Cellipse cx='9' cy='-5' rx='4' ry='5.5'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E");
-    background-size: 46px 46px;
-  }
-
-  main[data-theme='capy'] .card {
-    border-color: #ead9c0;
-    box-shadow: 0 2px 10px rgba(140, 100, 60, 0.1);
-  }
-  main[data-theme='capy'] h2::before {
-    content: '🐾 ';
-    font-size: 0.95em;
-  }
-  main[data-theme='capy'] button.record,
-  main[data-theme='capy'] button.stop,
-  main[data-theme='capy'] button.secondary,
-  main[data-theme='capy'] button.small {
-    border-radius: 999px;
-  }
-  main[data-theme='capy'] .badge {
-    border-radius: 999px;
-  }
-  main[data-theme='capy'] .source,
-  main[data-theme='capy'] .link-row,
-  main[data-theme='capy'] input.text,
-  main[data-theme='capy'] select,
-  main[data-theme='capy'] textarea.patterns {
-    border-radius: 12px;
-  }
-  main[data-theme='capy'] .progress-fill {
-    background: var(--capy);
-  }
-  main[data-theme='capy'] .spinner {
-    border-top-color: var(--capy);
-  }
-  main[data-theme='capy'] .count {
-    color: var(--capy);
-  }
-  main[data-theme='capy'] .info {
-    border-radius: 999px;
-    background: #f2e3cb;
-  }
-
-  /* ---------- 目的地一行摘要＋狀態燈（C-1）／首次設定精靈（C-2） ---------- */
-  .dest-row {
-    display: flex;
+  /* ═══════ info tooltip（純 CSS：hover 或鍵盤 focus 都看得到） ═══════ */
+  .tip {
+    position: relative;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    width: 100%;
-    margin-top: 8px;
-    padding: 6px 8px;
-    background: var(--card-inset);
+    flex-shrink: 0;
+    border: none;
+    background: none;
+    padding: 0;
+    margin: 0;
+    cursor: help;
+    color: inherit;
+    font: inherit;
+    line-height: 0;
+  }
+  .tip:focus-visible {
+    outline: 2px solid #ff6262;
+    outline-offset: 2px;
+    border-radius: var(--radius-full);
+  }
+  .info {
+    display: block;
+    color: var(--icon-info);
+  }
+  .tip-body {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: -6px;
+    z-index: 40;
+    width: max-content;
+    max-width: 250px;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    color: var(--fg);
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    color: var(--text-dim);
     font-size: 12px;
+    font-weight: 400;
+    line-height: 1.5;
     text-align: left;
+    /* 兩行提示以 \n 傳入，這裡才排得開 */
+    white-space: pre-line;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.06);
+    pointer-events: none;
+    display: none;
   }
-  .dest-row:hover {
-    background: var(--hover);
-    color: var(--text);
+  .tip.right .tip-body {
+    left: auto;
+    right: -6px;
   }
-  .dest-dot {
-    font-size: 10px;
-    line-height: 1;
+  .tip:hover .tip-body,
+  .tip:focus-visible .tip-body {
+    display: block;
   }
-  .dest-dot.ok {
-    color: var(--ok);
-  }
-  .dest-dot.warn {
-    color: var(--warn);
-  }
-  .dest-dot.off {
-    color: var(--text-faint);
-  }
-  .dest-text {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .dest-pending {
-    margin-top: 4px;
-    font-size: 11px;
-    color: var(--warn);
-  }
-  .wiz-dests {
+
+  /* ═══════ 渲染錯誤保底 ═══════ */
+  .crash {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 16px;
+    border-radius: var(--radius-lg);
+    background: var(--err-bg);
+    color: var(--err-fg);
+    font-size: 13px;
+    line-height: 1.5;
   }
-  /* ---------- 設定區「錄影存到哪」三選一 segmented control ---------- */
-  .seg-row {
+
+  /* ═══════ toast ═══════ */
+  .toast-wrap {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 20px;
     display: flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 999;
   }
-  .seg-btn {
-    flex: 1;
-    padding: 7px 4px;
-    border-radius: 0;
-    border-right: 1px solid var(--border);
-    background: var(--card-inset);
-    color: var(--text-dim);
-    font-size: 12px;
-  }
-  .seg-btn:last-child {
-    border-right: none;
-  }
-  .seg-btn:hover:not(:disabled) {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .seg-btn.active {
-    background: var(--btn);
-    color: var(--text);
-    font-weight: 600;
-  }
-  /* Google 連線狀態行：狀態燈＋帳號（未連線時為原地連結按鈕／Client ID 輸入） */
-  .conn-row {
+  .toast {
     display: flex;
     align-items: center;
-    gap: 6px;
-    min-width: 0;
+    gap: 8px;
+    max-width: 88%;
+    padding: 12px 16px;
+    border-radius: var(--radius-full);
+    background: var(--fg);
+    color: var(--bg);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 8px 24px rgb(0 0 0 / 0.18), 0 2px 6px rgb(0 0 0 / 0.08);
+    animation: cap-toast 0.22s ease-out;
   }
-  .conn-row .text {
-    flex: 1;
-    min-width: 0;
-  }
-  .conn-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 12.5px;
-  }
-  main[data-theme='capy'] .dest-row {
-    border-radius: 999px;
+  @keyframes cap-toast {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 </style>

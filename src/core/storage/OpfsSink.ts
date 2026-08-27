@@ -86,7 +86,11 @@ export class OpfsSink implements StorageSink {
       await this.#writable.write(blob);
     } catch (first) {
       log.warn('chunk write failed, retrying once', first);
-      await this.#writable.write(blob); // 重試一次；再失敗交給上層 fatal
+      // 重試前先回到最後一個「確定寫好」的位移。第一次可能已經寫進去一部分才拋錯，
+      // 直接重寫會把那段位元組寫兩次，產出一個播不動的檔案。#bytes 只在整個 chunk
+      // 成功後才累加，所以它就是可信的位移；失敗時 seek 過去等於沒動。
+      await this.#writable.seek(this.#bytes);
+      await this.#writable.write(blob); // 再失敗交給上層 fatal
     }
   }
 

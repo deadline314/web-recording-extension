@@ -78,10 +78,26 @@ export interface BackgroundRequests {
       email: string | null;
       hasCustomId: boolean;
       customTail: string | null;
+      /** 是否已存自訂 client secret（有 → code flow + refresh token 長效授權） */
+      hasCustomSecret: boolean;
+      /** 是否已持有 refresh token（UI 顯示「長效授權已啟用」） */
+      hasRefreshToken: boolean;
     };
   };
   /** 儲存（加密）/清除（null）使用者自己的 client ID */
   'drive/setClientId': { payload: { clientId: string | null }; response: void };
+  /** 儲存（加密）/清除（null）選填的 client secret（啟用 refresh token 長效授權） */
+  'drive/setClientSecret': { payload: { clientSecret: string | null }; response: void };
+  /** Drive：列出使用者「我的雲端硬碟」根目錄下的資料夾（檔案儲存位置＝Google Drive 的下拉清單） */
+  'drive/listFolders': {
+    payload: void;
+    response: { folders: { id: string; name: string }[] };
+  };
+  /** Drive：在「我的雲端硬碟」根目錄建立資料夾（同名既有則直接沿用），回傳可直接選用的項目 */
+  'drive/createFolder': {
+    payload: { name: string };
+    response: { id: string; name: string };
+  };
   /** AI Desktop：驗證網址＋取得「已連動 KB 的 Drive 資料夾」清單（token 由 background 取得） */
   'aidesktop/folders': {
     payload: { baseUrl: string };

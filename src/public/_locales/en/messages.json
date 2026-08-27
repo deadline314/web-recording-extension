@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Capyture"
+    "message": "BSOS Record"
   },
   "extDesc": {
-    "message": "A calm capybara of a tab recorder: MP4 output, meeting archive, Drive upload, low memory."
+    "message": "Tab recorder with three one-tap quality presets: MP4 output, meeting archive, Drive upload, low memory."
   },
   "cmdStop": {
     "message": "Stop recording and save"

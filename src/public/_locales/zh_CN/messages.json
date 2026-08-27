@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Capyture"
+    "message": "BSOS Record"
   },
   "extDesc": {
-    "message": "像水豚一样淡定的标签页录制工具：MP4 输出、会议归档、Drive 上传、低内存占用"
+    "message": "画质三档一键切换的标签页录制工具：MP4 输出、会议归档、Drive 上传、低内存占用"
   },
   "cmdStop": {
     "message": "停止录制并保存"

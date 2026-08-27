@@ -32,16 +32,29 @@ export function handleMessages<T extends Target>(target: T, handlers: Partial<Ha
     const handler = (handlers as Record<string, (p: unknown, s: chrome.runtime.MessageSender) => unknown>)[
       msg.type
     ];
+    // 單次回應保護：sender 已消失（popup 關閉）時 sendResponse 會 throw；
+    // 序列化 handler 結果本身也可能 throw（DataCloneError）——兩者都不能讓
+    // 這條 listener 冒出未捕捉例外，否則整個 context 的訊息通道跟著壞掉。
+    let replied = false;
+    const reply = (res: WireResponse): void => {
+      if (replied) return;
+      replied = true;
+      try {
+        sendResponse(res);
+      } catch (e) {
+        log.debug(`sendResponse(${msg.type}) failed — receiver gone`, e);
+      }
+    };
     if (!handler) {
-      sendResponse({ ok: false, error: { code: 'NO_HANDLER', message: msg.type } } satisfies WireResponse);
+      reply({ ok: false, error: { code: 'NO_HANDLER', message: msg.type } });
       return undefined;
     }
     Promise.resolve()
       .then(() => handler(msg.payload, sender))
-      .then((data) => sendResponse({ ok: true, data } satisfies WireResponse))
+      .then((data) => reply({ ok: true, data }))
       .catch((e) => {
         log.warn(`handler ${msg.type} failed:`, e);
-        sendResponse({ ok: false, error: serializeError(e) } satisfies WireResponse);
+        reply({ ok: false, error: serializeError(e) });
       });
     return true; // async sendResponse
   });
@@ -59,14 +72,25 @@ export async function send<
 ): Promise<RequestMapOf<T>[K] extends { response: infer R } ? R : never> {
   const envelope: Envelope = { __wre: true, target, type, payload };
 
-  const raced = await Promise.race([
-    chrome.runtime.sendMessage(envelope).catch((e: unknown) => {
-      throw new AppError('NO_RESPONSE', `${type}: ${e instanceof Error ? e.message : String(e)}`);
-    }),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new AppError('TIMEOUT', `${type} timed out after ${timeoutMs}ms`)), timeoutMs),
-    ),
-  ]);
+  // timer 必須在 race 結束後清掉：部分呼叫的 timeout 長達 10 分鐘
+  //（orphan/export），不清會讓 callback 與 closure 一路存活到逾時為止。
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let raced: unknown;
+  try {
+    raced = await Promise.race([
+      chrome.runtime.sendMessage(envelope).catch((e: unknown) => {
+        throw new AppError('NO_RESPONSE', `${type}: ${e instanceof Error ? e.message : String(e)}`);
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new AppError('TIMEOUT', `${type} timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 
   const res = raced as WireResponse | undefined;
   if (!res) throw new AppError('NO_RESPONSE', `${type}: empty response`);

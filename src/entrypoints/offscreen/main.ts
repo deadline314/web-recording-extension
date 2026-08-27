@@ -132,21 +132,44 @@ handleMessages('offscreen', {
   },
 });
 
-/** 音量推送：popup 連上 Port 才推，斷線即停（不浪費 CPU） */
+/** 音量推送：popup 連上 Port 才推，斷線即停（不浪費 CPU）。
+ *  同時只保留一條 Port——popup 重開（或快速開關）時舊 Port 的 onDisconnect
+ *  不保證先到，沒有這道保險就會留下多個 20Hz timer 一直跑。 */
+let levelsPort: chrome.runtime.Port | null = null;
+let levelsTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopLevelsPush(): void {
+  if (levelsTimer) clearInterval(levelsTimer);
+  levelsTimer = null;
+  levelsPort = null;
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== LEVELS_PORT) return;
-  const timer = setInterval(() => {
+  if (levelsPort) {
+    try {
+      levelsPort.disconnect();
+    } catch {
+      /* 已斷線 */
+    }
+  }
+  stopLevelsPush();
+  levelsPort = port;
+  levelsTimer = setInterval(() => {
+    // 沒有音源時完全不送：popup 停在設定頁／預覽尚未啟動時零訊息成本
+    const hasSource = session?.active || previewAnalyser != null;
+    if (!hasSource) return;
     const levels: LevelsMessage = session?.active
       ? session.getLevels()
       : { tab: tabPreviewLevel(), mic: 0 };
     try {
       port.postMessage(levels);
     } catch {
-      clearInterval(timer);
+      stopLevelsPush();
     }
   }, LEVELS_PUSH_INTERVAL_MS);
   port.onDisconnect.addListener(() => {
-    clearInterval(timer);
+    if (levelsPort === port) stopLevelsPush();
     stopTabPreview(); // popup 關閉即釋放預覽擷取
   });
 });

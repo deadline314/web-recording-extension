@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Capyture"
+    "message": "BSOS Record"
   },
   "extDesc": {
-    "message": "카피바라처럼 차분한 탭 녹화 도구: MP4 출력, 회의 보관, Drive 업로드, 낮은 메모리"
+    "message": "화질 3단계만 고르면 되는 탭 녹화 도구: MP4 출력, 회의 보관, Drive 업로드, 낮은 메모리"
   },
   "cmdStop": {
     "message": "녹화 중지 후 저장"

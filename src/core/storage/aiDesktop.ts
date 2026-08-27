@@ -15,6 +15,14 @@ const log = createLogger('aiDesktop');
 
 const FETCH_TIMEOUT_MS = 10_000;
 
+/**
+ * 本擴充功能的 client 識別（X-Extension-Client header）。
+ * 範圍隔離契約：帶此 header 時，後端的資料夾清單只會列出「由本擴充功能
+ * 建立」的資料夾，且新建的資料夾會被打上此標記；舊版後端不認識此 header
+ * 會直接忽略（graceful degradation——行為回到未隔離的完整清單）。
+ */
+const EXTENSION_CLIENT = 'capyture';
+
 export interface LinkedFolder {
   kb_id: string;
   kb_name: string;
@@ -83,6 +91,10 @@ async function fetchJson<T>(
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
+      // 所有 API 呼叫一律帶上 client 識別；只有 linked-folders / folders
+      // 兩個端點會用到（範圍隔離），其餘端點後端會忽略。
+      'X-Extension-Client': EXTENSION_CLIENT,
+      ...((init.headers as Record<string, string> | undefined) ?? {}), // 呼叫端自帶 headers 不可被整包蓋掉
       ...(init.driveToken ? { 'X-Gdrive-Token': init.driveToken } : {}),
     };
     const res = await fetch(url, { ...init, headers, signal: controller.signal });
@@ -137,17 +149,14 @@ export async function probeHealth(baseUrl: string): Promise<HealthProbe> {
   }
 }
 
-/** @deprecated 改用 probeHealth（保留以防外部引用） */
-export async function checkHealth(baseUrl: string): Promise<boolean> {
-  return (await probeHealth(baseUrl)).ok;
-}
-
-/** 取得「已連動 KB 的 Drive 資料夾」清單（設定頁下拉選單的資料來源）。 */
+/** 取得「已連動 KB 的 Drive 資料夾」清單（設定頁下拉選單的資料來源）。
+ *  範圍隔離：新版後端只回傳由本擴充功能建立的資料夾（見 EXTENSION_CLIENT）。 */
 export async function fetchLinkedFolders(baseUrl: string, driveToken: string): Promise<LinkedFoldersResult> {
   return fetchJson<LinkedFoldersResult>(`${baseUrl}/api/extension/linked-folders`, { driveToken });
 }
 
-/** 「＋新增資料夾」：請後端一步建立 Drive 資料夾＋對應 KB，回傳可直接選用的項目。 */
+/** 「＋新增資料夾」：請後端一步建立 Drive 資料夾＋對應 KB，回傳可直接選用的項目。
+ *  新版後端會把資料夾標記為本擴充功能所建（之後才會出現在 fetchLinkedFolders 清單）。 */
 export async function createLinkedFolder(
   baseUrl: string,
   driveToken: string,

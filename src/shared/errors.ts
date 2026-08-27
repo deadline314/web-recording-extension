@@ -21,18 +21,32 @@ export type ErrCode =
   | 'DRIVE_AUTH_FAILED'
   | 'DRIVE_UPLOAD_FAILED'
   | 'TAB_CLOSED'
+  | 'SILENCE_TIMEOUT'
+  | 'MEETING_ENDED'
   | 'TIMEOUT'
   | 'NO_RESPONSE'
   | 'NO_HANDLER'
   | 'NOT_IMPLEMENTED'
   | 'UNKNOWN';
 
+/**
+ * 「自動停止」類的代碼：檔案已完整存檔，只是不是使用者按停止的。
+ * 語氣是提示不是錯誤，UI 據此套黃色橫幅而非紅色。新增自動停止原因時加進這裡即可。
+ */
+export const AUTO_STOP_CODES: readonly ErrCode[] = ['TAB_CLOSED', 'SILENCE_TIMEOUT', 'MEETING_ENDED'];
+
+export function isAutoStopCode(code: string): boolean {
+  return AUTO_STOP_CODES.includes(code as ErrCode);
+}
+
 export class AppError extends Error {
-  constructor(
-    public readonly code: ErrCode,
-    message: string,
-  ) {
+  // 一般欄位而非 constructor parameter property：後者是需要轉譯的 TS 專屬語法，
+  // 會讓這個模組沒辦法被 Node 的 type stripping 直接載入（selfcheck 要讀它）。
+  readonly code: ErrCode;
+
+  constructor(code: ErrCode, message: string) {
     super(message);
+    this.code = code;
     this.name = 'AppError';
   }
 }

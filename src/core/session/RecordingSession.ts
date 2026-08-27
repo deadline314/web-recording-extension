@@ -7,11 +7,14 @@
  * - 麥克風中途拔除 → 移除混音、繼續錄、回報降級
  * - sink fatal（寫入失敗/背壓/配額）→ salvage：先保資料再報錯
  * - 配額巡檢：錄製中每 30s 檢查，逼近上限自動停止
+ * - 靜音巡檢：分頁（或退化後的麥克風）持續無聲達上限自動停止存檔
  * - dispose 冪等、每步獨立 try/catch
  */
 import { AppError, serializeError, type SerializedError } from '@/shared/errors';
 import { createLogger } from '@/shared/logger';
 import { AudioPipeline } from '@/core/audio/AudioPipeline';
+import { SilenceWatcher } from '@/core/audio/SilenceWatcher';
+import { SILENCE } from '@/shared/silence';
 import type { CaptureAdapter } from '@/core/capture/CaptureAdapter';
 import { pickMimeType } from '@/core/recording/codec';
 import { patchMp4Duration } from '@/core/recording/mp4DurationPatch';
@@ -56,9 +59,10 @@ export class RecordingSession {
   #pausedAt = 0;
   #statsTimer: ReturnType<typeof setInterval> | null = null;
   #quotaTimer: ReturnType<typeof setInterval> | null = null;
+  #silenceTimer: ReturnType<typeof setInterval> | null = null;
+  #silence: SilenceWatcher | null = null;
   #blobUrl: string | null = null;
   #micStream: MediaStream | null = null;
-  #onDeviceChange: (() => void) | null = null;
 
   constructor(capture: CaptureAdapter, events: SessionEvents) {
     this.#capture = capture;
@@ -152,6 +156,7 @@ export class RecordingSession {
 
       this.#engine.start();
       this.#startedAt = Date.now();
+      this.#silence = new SilenceWatcher(SILENCE);
       this.#startTimers();
       this.#phase = 'active';
       log.info('session active:', fileName);
@@ -176,6 +181,9 @@ export class RecordingSession {
       this.#pausedAccum += Date.now() - this.#pausedAt;
       this.#pausedAt = 0;
     }
+    // 使用者剛動過手 = 人在，靜音累積重新算起
+    // （暫停期間本來就不會累積：#elapsedMs() 在暫停時凍結）
+    this.#silence?.reset();
   }
 
   /** 正常停止（或自動停止）：finalize → blob URL → onFinalized */
@@ -281,13 +289,30 @@ export class RecordingSession {
         }
       });
     }, QUOTA_CHECK_INTERVAL_MS);
+
+    // 靜音巡檢：整段包 try/catch——偵測壞掉只是少一個便利功能，絕不能弄掉錄影
+    this.#silenceTimer = setInterval(() => {
+      try {
+        const watcher = this.#silence;
+        const pipeline = this.#pipeline;
+        if (!watcher || !pipeline) return;
+        const { level, hasSource } = pipeline.getDetectionSample();
+        if (!watcher.update(this.#elapsedMs(), level, hasSource)) return;
+        log.info('silence timeout — auto stopping and saving');
+        void this.stop('SILENCE_TIMEOUT');
+      } catch (e) {
+        log.warn('silence check failed (recording unaffected)', e);
+      }
+    }, SILENCE.sampleIntervalMs);
   }
 
   #stopTimers(): void {
     if (this.#statsTimer) clearInterval(this.#statsTimer);
     if (this.#quotaTimer) clearInterval(this.#quotaTimer);
+    if (this.#silenceTimer) clearInterval(this.#silenceTimer);
     this.#statsTimer = null;
     this.#quotaTimer = null;
+    this.#silenceTimer = null;
   }
 
   /** 冪等資源釋放；每步獨立 try/catch */
@@ -305,14 +330,7 @@ export class RecordingSession {
     }
     this.#pipeline = null;
     this.#engine = null;
+    this.#silence = null;
     this.#micStream = null;
-    if (this.#onDeviceChange) {
-      try {
-        navigator.mediaDevices.removeEventListener('devicechange', this.#onDeviceChange);
-      } catch {
-        /* ignore */
-      }
-      this.#onDeviceChange = null;
-    }
   }
 }

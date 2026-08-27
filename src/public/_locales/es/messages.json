@@ -1,9 +1,9 @@
 {
   "extName": {
-    "message": "Capyture"
+    "message": "BSOS Record"
   },
   "extDesc": {
-    "message": "Un grabador de pestañas tranquilo como un capibara: MP4, archivo de reuniones, subida a Drive, poca memoria."
+    "message": "Grabador de pestañas con tres niveles de calidad: MP4, archivo de reuniones, subida a Drive, poca memoria."
   },
   "cmdStop": {
     "message": "Detener y guardar"
