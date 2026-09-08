@@ -22,7 +22,9 @@ export class ChromeTabCaptureAdapter implements CaptureAdapter {
 
   async acquireTabStream(streamId: string, config: RecordingConfig): Promise<MediaStream> {
     try {
-      // chromeMediaSource 為 Chrome 專屬非標準 constraint
+      // chromeMediaSource 為 Chrome 專屬非標準 constraint。
+      // 音訊一律要（純音訊模式就是為了它才來取分頁串流）；影像則看開關——
+      // 純音訊模式下多要一條 video track，等於白白付整條擷取與編碼的成本。
       const constraints = {
         audio: {
           mandatory: {
@@ -30,15 +32,19 @@ export class ChromeTabCaptureAdapter implements CaptureAdapter {
             chromeMediaSourceId: streamId,
           },
         },
-        video: {
-          mandatory: {
-            chromeMediaSource: 'tab',
-            chromeMediaSourceId: streamId,
-            maxWidth: config.width,
-            maxHeight: config.height,
-            maxFrameRate: config.frameRate,
-          },
-        },
+        ...(config.video.enabled
+          ? {
+              video: {
+                mandatory: {
+                  chromeMediaSource: 'tab',
+                  chromeMediaSourceId: streamId,
+                  maxWidth: config.width,
+                  maxHeight: config.height,
+                  maxFrameRate: config.frameRate,
+                },
+              },
+            }
+          : {}),
       } as unknown as MediaStreamConstraints;
 
       const stream = await navigator.mediaDevices.getUserMedia(constraints);

@@ -14,6 +14,13 @@
  */
 import assert from 'node:assert/strict';
 import { SilenceWatcher } from '../src/core/audio/SilenceWatcher.ts';
+import {
+  captureModeOf,
+  hasAnySource,
+  isAudioOnly,
+  isSilentVideo,
+  needsTabStream,
+} from '../src/core/session/captureMode.ts';
 import { SILENCE, SILENCE_GRACE_MIN, SILENCE_TIMEOUT_MIN } from '../src/shared/silence.ts';
 import { AUTO_STOP_CODES } from '../src/shared/errors.ts';
 import { en } from '../src/shared/locales/en.ts';
@@ -167,4 +174,62 @@ function assertNear(actual, expected, msg) {
   }
 }
 
-console.log(`selfcheck: 13/13 passed (${AUTO_STOP_CODES.length} auto-stop codes x ${Object.keys(LOCALES).length} locales)`);
+// 14) 三個來源開關的完整真值表。
+//     這組判定同時決定「按鈕能不能按」「要不要取 streamId」「輸出 .mp4 還是 .m4a」，
+//     一格錯掉就是錄不起來或錄出空檔案，所以八種組合全部釘死。
+{
+  const S = (video, tabAudio, mic) => ({
+    video: { enabled: video },
+    tabAudio: { enabled: tabAudio, gain: 1 },
+    mic: { enabled: mic, gain: 1, deviceId: null, processing: 'meeting' },
+  });
+
+  //          影像   分頁音訊  麥克風   mode         純音訊  需要分頁串流  可開錄  無聲影片
+  const TABLE = [
+    [true,  true,  true,  'video',    false, true,  true,  false],
+    [true,  true,  false, 'video',    false, true,  true,  false],
+    [true,  false, true,  'video',    false, true,  true,  false],
+    [true,  false, false, 'video',    false, true,  true,  true ],
+    [false, true,  true,  'audio',    true,  true,  true,  false],
+    [false, true,  false, 'audio',    true,  true,  true,  false],
+    [false, false, true,  'mic-only', true,  false, true,  false],
+    [false, false, false, 'none',     false, false, false, false],
+  ];
+
+  for (const [v, ta, m, mode, audioOnly, needsTab, canRec, silentVid] of TABLE) {
+    const s = S(v, ta, m);
+    const at = `[影像=${v} 分頁音訊=${ta} 麥克風=${m}]`;
+    assert.equal(captureModeOf(s), mode, `${at} captureModeOf`);
+    assert.equal(isAudioOnly(s), audioOnly, `${at} isAudioOnly`);
+    assert.equal(needsTabStream(s), needsTab, `${at} needsTabStream`);
+    assert.equal(hasAnySource(s), canRec, `${at} hasAnySource`);
+    assert.equal(isSilentVideo(s), silentVid, `${at} isSilentVideo`);
+  }
+
+  // 不變式：不能同時「不需要分頁串流」又「不是純音訊」——那代表要錄影卻不擷取分頁
+  for (const [v, ta, m] of TABLE) {
+    const s = S(v, ta, m);
+    if (!hasAnySource(s)) continue;
+    assert.ok(needsTabStream(s) || isAudioOnly(s), '無分頁串流的錄影組合不該存在');
+  }
+}
+
+// 15) 1.7.0 新增的文案不能缺譯，且佔位符要與 en 一致。
+//     savedToast 特別重要：少了 {0} 不會報錯，只會讓 toast 靜默不顯示檔名。
+{
+  const KEYS = ['videoLabel', 'audioOnlyBadge', 'noSourceWarn', 'audioTipVideo', 'savedToast', 'audioTitle'];
+  for (const key of KEYS) {
+    const base = en[key];
+    assert.ok(base, `en 缺少 ${key}`);
+    const wanted = new Set(base.match(/\{\d+\}/g) ?? []);
+    for (const [name, dict] of Object.entries(LOCALES)) {
+      const text = dict[key];
+      assert.ok(text, `${name} 缺少 ${key}（會靜默 fallback 成英文）`);
+      const got = new Set(text.match(/\{\d+\}/g) ?? []);
+      assert.deepEqual(got, wanted, `${name}.${key} 的佔位符與 en 不一致`);
+    }
+  }
+  assert.ok(en.savedToast.includes('{0}'), 'savedToast 必須帶 {0}，否則 toast 不會顯示檔名');
+}
+
+console.log(`selfcheck: 15/15 passed (${AUTO_STOP_CODES.length} auto-stop codes x ${Object.keys(LOCALES).length} locales)`);

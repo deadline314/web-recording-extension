@@ -16,7 +16,13 @@ import { AudioPipeline } from '@/core/audio/AudioPipeline';
 import { SilenceWatcher } from '@/core/audio/SilenceWatcher';
 import { SILENCE } from '@/shared/silence';
 import type { CaptureAdapter } from '@/core/capture/CaptureAdapter';
-import { pickMimeType } from '@/core/recording/codec';
+import {
+  isAudioMimeType,
+  needsMp4DurationPatch,
+  pickAudioMimeType,
+  pickMimeType,
+} from '@/core/recording/codec';
+import { isAudioOnly, needsTabStream } from './captureMode';
 import { patchMp4Duration } from '@/core/recording/mp4DurationPatch';
 import { RecordingEngine } from '@/core/recording/RecordingEngine';
 import { OpfsSink } from '@/core/storage/OpfsSink';
@@ -85,7 +91,15 @@ export class RecordingSession {
     return this.#pipeline?.getLevels() ?? { tab: 0, mic: 0 };
   }
 
-  async start(streamId: string, config: RecordingConfig, fileName: string): Promise<{ degraded: string[] }> {
+  /**
+   * @param streamId 分頁擷取的 streamId。**純麥克風模式為 null**——那個模式不需要
+   *                 `tabCapture`，連帶不需要分頁擷取權限。
+   */
+  async start(
+    streamId: string | null,
+    config: RecordingConfig,
+    fileName: string,
+  ): Promise<{ degraded: string[] }> {
     if (this.#phase !== 'idle') throw new AppError('INVALID_STATE', `session phase=${this.#phase}`);
     this.#phase = 'starting';
     this.#fileName = fileName;
@@ -93,34 +107,58 @@ export class RecordingSession {
 
     try {
       await assertEnoughQuota();
-      // 開始前就確定 codec，不會錄到一半才失敗；偏好不支援時 fallback 並回報 degraded
+      const audioOnly = isAudioOnly(config);
+      // 開始前就確定 codec，不會錄到一半才失敗；偏好不支援時 fallback 並回報 degraded。
+      // 純音訊與錄影是兩條獨立的候選鏈——popup 帶進來的 mimeType 必須屬於正確的那條，
+      // 否則（例如使用者剛取消勾選分頁影像）會拿影片容器去錄純音訊。
       let mimeType: string;
-      if (config.mimeType && MediaRecorder.isTypeSupported(config.mimeType)) {
+      const preferOk =
+        !!config.mimeType &&
+        isAudioMimeType(config.mimeType) === audioOnly &&
+        MediaRecorder.isTypeSupported(config.mimeType);
+      if (preferOk) {
         mimeType = config.mimeType;
+      } else if (audioOnly) {
+        const picked = pickAudioMimeType();
+        mimeType = picked.mimeType;
+        if (picked.fellBack) this.#degraded.push('FORMAT_FALLBACK');
       } else {
         const picked = pickMimeType(config.format);
         mimeType = picked.mimeType;
         if (config.mimeType !== '' || picked.fellBack) this.#degraded.push('FORMAT_FALLBACK');
       }
 
-      // 1) 分頁串流
-      const tabStream = await this.#capture.acquireTabStream(streamId, config);
-      const videoTrack = tabStream.getVideoTracks()[0];
-      if (!videoTrack) throw new AppError('CAPTURE_FAILED', 'no video track');
+      // 1) 分頁串流（純麥克風模式完全跳過）
+      let tabStream: MediaStream | null = null;
+      let videoTrack: MediaStreamTrack | null = null;
+      if (needsTabStream(config)) {
+        if (!streamId) throw new AppError('CAPTURE_FAILED', 'tab stream required but no streamId');
+        tabStream = await this.#capture.acquireTabStream(streamId, config);
+        if (config.video.enabled) {
+          videoTrack = tabStream.getVideoTracks()[0] ?? null;
+          if (!videoTrack) throw new AppError('CAPTURE_FAILED', 'no video track');
+        }
+      }
 
       // 2) 音訊管線
       this.#pipeline = new AudioPipeline();
-      const tabHasAudio = this.#pipeline.attachTab(tabStream, config.tabAudio.enabled, config.tabAudio.gain);
-      if (config.tabAudio.enabled && !tabHasAudio) {
-        // 分頁本身沒有聲音來源（對應常見差評「錄不到系統聲音」）→ 即時告知使用者
-        this.#degraded.push('TAB_AUDIO_MISSING');
+      let tabAudioRecording = false;
+      if (tabStream) {
+        const tabHasAudio = this.#pipeline.attachTab(tabStream, config.tabAudio.enabled, config.tabAudio.gain);
+        tabAudioRecording = config.tabAudio.enabled && tabHasAudio;
+        if (config.tabAudio.enabled && !tabHasAudio) {
+          // 分頁本身沒有聲音來源（對應常見差評「錄不到系統聲音」）→ 即時告知使用者
+          this.#degraded.push('TAB_AUDIO_MISSING');
+        }
       }
 
+      let micRecording = false;
       if (config.mic.enabled) {
         try {
           this.#micStream = await this.#capture.acquireMicStream(config.mic);
           this.#pipeline.attachMic(this.#micStream, config.mic.gain);
           this.#watchMic(this.#micStream);
+          micRecording = true;
         } catch (e) {
           // 降級：麥克風失敗不中斷錄影
           log.warn('mic acquisition failed — degrading to tab audio only', e);
@@ -128,17 +166,27 @@ export class RecordingSession {
         }
       }
 
+      // 純音訊模式下所有音訊來源都掛掉 = 錄出來必定是空檔案。
+      // 錄影模式還有畫面可留（無聲影片仍是個檔案），純音訊沒有，寧可當場失敗。
+      if (audioOnly && !tabAudioRecording && !micRecording) {
+        throw new AppError('CAPTURE_FAILED', 'audio-only recording has no usable audio source');
+      }
+
       // 3) sink（fatal 走 salvage）
       this.#sink = new OpfsSink((err) => void this.#salvage(err));
       await this.#sink.open(fileName);
 
-      // 4) 錄製串流 = 影像 + 混音
-      const recStream = new MediaStream([videoTrack, ...this.#pipeline.mixedAudioTracks]);
+      // 4) 錄製串流 = （影像）+ 混音
+      const recStream = new MediaStream([
+        ...(videoTrack ? [videoTrack] : []),
+        ...this.#pipeline.mixedAudioTracks,
+      ]);
       this.#engine = new RecordingEngine(
         recStream,
         {
           mimeType,
-          videoBitsPerSecond: config.videoBitsPerSecond,
+          // 沒有影像就不能傳影像位元率：MediaRecorder 會據此配置編碼器
+          videoBitsPerSecond: videoTrack ? config.videoBitsPerSecond : 0,
           audioBitsPerSecond: config.audioBitsPerSecond,
           timesliceMs: config.timesliceMs,
         },
@@ -148,9 +196,12 @@ export class RecordingSession {
         },
       );
 
-      // 5) 分頁被關 / 擷取被終止 → 自動存檔
-      videoTrack.addEventListener('ended', () => {
-        log.info('video track ended — auto stop');
+      // 5) 分頁被關 / 擷取被終止 → 自動存檔。
+      // 錄影模式看 video track；純音訊模式沒有 video track，改看分頁的 audio track。
+      // 純麥克風模式沒有任何分頁串流，改由 background 的 tabs.onRemoved 負責。
+      const tabLifecycleTrack = videoTrack ?? tabStream?.getAudioTracks()[0] ?? null;
+      tabLifecycleTrack?.addEventListener('ended', () => {
+        log.info('tab track ended — auto stop');
         void this.stop('TAB_CLOSED');
       });
 
@@ -198,8 +249,9 @@ export class RecordingSession {
       await this.#engine?.stop(); // 含 watchdog
       const artifact = await this.#sink!.finalize();
       // fMP4 時長修補：讓 Windows 內建播放器等依賴 moov duration 的播放器能拖時間軸
-      //（就地位元組修補，失敗靜默略過、不影響存檔）
-      if (mimeType.startsWith('video/mp4')) {
+      //（就地位元組修補，失敗靜默略過、不影響存檔）。
+      // 音訊的 audio/mp4 同樣是 fragmented MP4，同一支 patch 通用。
+      if (needsMp4DurationPatch(mimeType)) {
         await patchMp4Duration(await getRecordingFileHandle(artifact.fileName), durationMs);
       }
       const file = await getRecordingFile(artifact.fileName);

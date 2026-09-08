@@ -35,7 +35,8 @@ export interface QueueStatus {
 export interface BackgroundRequests {
   'session/start': {
     payload: {
-      streamId: string;
+      /** 分頁擷取 streamId；純麥克風模式不需要擷取分頁，為 null */
+      streamId: string | null;
       tabId: number;
       tabTitle: string;
       config: RecordingConfig;
@@ -125,7 +126,7 @@ export interface BackgroundRequests {
 /** ---- offscreen 收的訊息 ---- */
 export interface OffscreenRequests {
   'rec/start': {
-    payload: { streamId: string; config: RecordingConfig; fileName: string };
+    payload: { streamId: string | null; config: RecordingConfig; fileName: string };
     response: { degraded: string[] };
   };
   'rec/stop': { payload: { reason: string | null }; response: void };

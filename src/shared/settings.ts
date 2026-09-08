@@ -114,6 +114,15 @@ export function qualityOf(rec: RecordingConfig): QualityId {
 /** 固定音訊位元率（UI 不再提供選項） */
 export const AUDIO_BITRATE = 192_000;
 
+/**
+ * 純音訊模式的位元率。錄影時音訊只是配角，96 kbps 會顯得吝嗇；
+ * 但純音訊檔的體積就是全部，AAC 96 kbps 立體聲對人聲綽綽有餘。
+ *
+ * 維持立體聲而非強制單聲道：「純音訊」不等於「純人聲」，使用者可能是關掉畫面
+ * 只錄一個分頁的音樂，強制 mono 會毀掉那個用途。
+ */
+export const AUDIO_ONLY_BITRATE = 96_000;
+
 /** 目前 schema 版本：
  *  2 = 錄影倒數預設改為關閉；3 = 主題精簡為 system/light/dark；
  *  4 = 畫質改為三段預設、音訊位元率固定、倒數與「詢問儲存位置」移除（見 migrate） */
@@ -127,8 +136,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     mimeType: '',
     audioBitsPerSecond: AUDIO_BITRATE,
     timesliceMs: 2000,
+    // 1.7.0 新增。既有安裝由 mergeWithDefaults 自動補 true，行為與升級前一致，
+    // 因此不需要 schema 遷移（見 docs/design/audio-only-recording.md §4.2）
+    video: { enabled: true },
     tabAudio: { enabled: true, gain: 1 },
     mic: {
+      // 刻意維持關閉：開啟 + 尚未授權會讓使用者第一次錄影就吃到 MIC_FAILED 降級提示
       enabled: false,
       gain: 1,
       deviceId: null,

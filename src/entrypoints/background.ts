@@ -23,7 +23,7 @@ import {
   hasDriveRefreshToken,
   resetDriveWebAuth,
 } from '@/core/auth/DriveAuth';
-import { fileExtensionFor } from '@/core/recording/codec';
+import { baseMimeType, fileExtensionFor } from '@/core/recording/codec';
 import { DriveClient } from '@/core/storage/drive/DriveClient';
 import { drainIngestQueue, enqueueIngest, pendingIngestCount } from '@/core/storage/ingestQueue';
 import { drainUploadQueue, enqueueUpload, pendingUploadCount, pendingUploadFileNames } from '@/core/storage/uploadQueue';
@@ -388,7 +388,8 @@ export default defineBackground(() => {
   }
 
   async function startSession(payload: {
-    streamId: string;
+    /** 純麥克風模式不需要分頁擷取，為 null */
+    streamId: string | null;
     tabId: number;
     tabTitle: string;
     config: RecordingConfig;
@@ -584,7 +585,7 @@ export default defineBackground(() => {
             file,
             name: payload.result.fileName,
             parentId: folderId,
-            mimeType: config?.mimeType || 'video/webm',
+            mimeType: baseMimeType(config?.mimeType || 'video/webm'),
             onProgress: (p) => {
               uploadProgress = p;
               pushUpdate();
@@ -603,7 +604,7 @@ export default defineBackground(() => {
               fileId: uploaded.id,
               fileName: payload.result.fileName,
               folderId: ai.folderId,
-              mimeType: config?.mimeType || 'video/webm',
+              mimeType: baseMimeType(config?.mimeType || 'video/webm'),
               recordingStartedAt: new Date(recStart).toISOString(),
               recordingEndedAt: new Date(recStart + payload.result.durationMs).toISOString(),
             };
@@ -648,7 +649,7 @@ export default defineBackground(() => {
             const recStart = current?.startedAt ?? Date.now() - payload.result.durationMs;
             await enqueueUpload({
               fileName: payload.result.fileName,
-              mimeType: config?.mimeType || 'video/webm',
+              mimeType: baseMimeType(config?.mimeType || 'video/webm'),
               folderId: aiActive ? ai.folderId : archive.driveFolderId || null, // null = 補上傳時走 ensureFolderPath 路徑模式
               subfolder: sanitizeSegment(archive.subfolder) || 'BSOS Record',
               project: sanitizeSegment(meta?.project ?? ''),
@@ -756,7 +757,7 @@ export default defineBackground(() => {
   // 錄影中的分頁從「會議頁」導航到「非會議頁」（散會後跳回首頁/關閉視訊）
   // → 自動停止並存檔，避免錄到散會後的閒置畫面、也免去手動操作。
   // 比對基準 = 錄影開始時的 URL；patterns 沿用 meetingPrompt 設定。
-  // 分頁直接關閉的情況由 capture stream 結束處理（既有行為，不在此重複）。
+  // 分頁直接關閉的情況見下方 tabs.onRemoved。
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (!current || tabId !== current.tabId || !changeInfo.url) return;
     if (sm.state !== 'recording' && sm.state !== 'paused') return;
@@ -956,6 +957,18 @@ export default defineBackground(() => {
 
   chrome.tabs.onRemoved.addListener((tabId) => {
     promptedTabs.delete(tabId);
+  });
+
+  // 錄製中的分頁被關閉 → 停止並存檔。
+  //
+  // 純麥克風模式沒有任何分頁串流，offscreen 端的 track `ended` 事件不會觸發，
+  // 這裡是它唯一的停止路徑。其餘模式此監聽與 track `ended` 會競爭，兩邊都安全：
+  // 狀態機守門擋掉較慢的那次，而 offscreen 的 `session.stop()` 本身冪等。
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (!current || tabId !== current.tabId) return;
+    if (sm.state !== 'recording' && sm.state !== 'paused') return;
+    log.info('recording tab closed — auto stop');
+    void stopSession('TAB_CLOSED');
   });
 
   chrome.notifications?.onClicked.addListener((notifId) => {

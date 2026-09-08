@@ -16,6 +16,12 @@ export interface AudioSourceConfig {
   gain: number;
 }
 
+/** 分頁影像來源。目前只有開關，獨立成介面是為了日後加欄位（裁切、游標）不動呼叫端 */
+export interface VideoSourceConfig {
+  /** false = 純音訊模式，輸出 .m4a 而非 .mp4 */
+  enabled: boolean;
+}
+
 /** 麥克風音訊處理模式 */
 export type MicProcessingMode = 'meeting' | 'natural' | 'raw';
 
@@ -47,6 +53,7 @@ export interface RecordingConfig {
   videoBitsPerSecond: number;
   audioBitsPerSecond: number;
   timesliceMs: number;
+  video: VideoSourceConfig;
   tabAudio: AudioSourceConfig;
   mic: MicConfig;
   destination: 'local' | 'drive';

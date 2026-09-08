@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { micProcessingConstraints } from '@/core/audio/micProcessing';
-  import { isFormatSupported, pickMimeType } from '@/core/recording/codec';
+  import { isFormatSupported, pickAudioMimeType, pickMimeType } from '@/core/recording/codec';
+  import { hasAnySource, isAudioOnly, isSilentVideo, needsTabStream } from '@/core/session/captureMode';
   import type {
     MeetingMeta,
     MicProcessingMode,
@@ -29,6 +30,7 @@
   import { MAX_RECENT, listRecent, type RecentRecording } from '@/shared/recent';
   import { ensureHostPermission, normalizeBaseUrl, type LinkedFolder } from '@/core/storage/aiDesktop';
   import {
+    AUDIO_ONLY_BITRATE,
     DEFAULT_SETTINGS,
     QUALITY_IDS,
     QUALITY_PRESETS,
@@ -117,6 +119,8 @@
   let recent = $state<RecentRecording[]>([]);
   /** 存檔完成 toast（2.4 秒後自動消失，不留常駐提示） */
   let toast = $state('');
+  /** toast 的完整內容（檔名被 ellipsis 截斷時，hover 看得到全名） */
+  let toastTitle = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   /** 主畫面「重新連線」圖示按鈕的轉圈狀態 */
   let relinking = $state(false);
@@ -350,10 +354,14 @@
     return r ? `${r.fileName}|${r.sizeBytes}` : '';
   }
 
-  function showToast(msg: string): void {
+  function showToast(msg: string, full = ''): void {
     toast = msg;
+    toastTitle = full;
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (toast = ''), 2400);
+    toastTimer = setTimeout(() => {
+      toast = '';
+      toastTitle = '';
+    }, 2400);
   }
 
   $effect(() => {
@@ -361,7 +369,11 @@
     if (!toastArmed || key === lastSavedKey) return;
     lastSavedKey = key;
     if (key) {
-      showToast(t('savedToast'));
+      // 檔名可能很長（分頁標題最多 40 字 ＋ 時間戳），畫面上以 ellipsis 截斷，
+      // 完整檔名放 title 供 hover 檢視。錄影與純音訊共用同一套文案——
+      // 副檔名本身就說明了它是什麼。
+      const name = snapshot?.lastResult?.fileName ?? '';
+      showToast(t('savedToast', name), name);
       void listRecent().then((r) => (recent = r));
     }
   });
@@ -844,13 +856,19 @@
   }
 
   // ---------- actions ----------
-  const noAudioSelected = $derived(!settings.recording.tabAudio.enabled && !settings.recording.mic.enabled);
+  // 三個來源開關的判定全部來自 core/session/captureMode，與 background／offscreen
+  // 共用同一組規則——條件散在各處，日後加來源必然會漏改其中一個。
+  /** 影像有開但兩個音訊都關 = 無聲影片：合法但可能非本意，沿用「按兩次確認」 */
+  const noAudioSelected = $derived(isSilentVideo(settings.recording));
+  /** 三個全關：錄了也是空檔案，直接擋掉 */
+  const noSourceSelected = $derived(!hasAnySource(settings.recording));
+  const audioOnly = $derived(isAudioOnly(settings.recording));
   $effect(() => {
     if (!noAudioSelected) noAudioConfirmed = false;
   });
 
   async function startRecording(): Promise<void> {
-    if (busy || !activeTab) return;
+    if (busy || !activeTab || noSourceSelected) return;
     // 防呆：兩個音訊來源都關閉 → 第一次點先警告，再點一次才真的開錄
     if (noAudioSelected && !noAudioConfirmed) {
       noAudioConfirmed = true;
@@ -860,19 +878,29 @@
     uiError = null;
     try {
       await saveSettings($state.snapshot(settings));
-      const { mimeType } = pickMimeType(settings.recording.format);
+      const rec = $state.snapshot(settings).recording;
+      // 純音訊與錄影是兩條獨立的容器候選鏈。offscreen 端會再驗一次型別是否相符，
+      // 這裡先挑好只是為了「開錄前就知道副檔名」（background 用它組檔名）。
+      const { mimeType } = audioOnly ? pickAudioMimeType() : pickMimeType(rec.format);
       // tags 留空：標籤交由 AI Desktop 在分析時補上（sidecar schema 不變）
       const meta: MeetingMeta | null = settings.archive.enabled
         ? { meetingId: metaMeetingId.trim(), project: '', tags: [] }
         : null;
-      // 同一分頁不能同時有兩個擷取：先等預覽完全釋放，再取正式擷取的 streamId
+      // 同一分頁不能同時有兩個擷取：先等預覽完全釋放，再取正式擷取的 streamId。
+      // 純麥克風模式不碰 tabCapture，連 streamId 都不用取——受限頁面（chrome://）
+      // 因此也錄得起來。
       await stopTabPreview();
-      const streamId = await acquireStreamId(activeTab.id);
+      const streamId = needsTabStream(rec) ? await acquireStreamId(activeTab.id) : null;
       await send('background', 'session/start', {
         streamId,
         tabId: activeTab.id,
         tabTitle: activeTab.title,
-        config: { ...$state.snapshot(settings).recording, mimeType },
+        config: {
+          ...rec,
+          mimeType,
+          // 錄影時音訊是配角；純音訊時檔案體積就是全部，降到 96k 立體聲
+          audioBitsPerSecond: audioOnly ? AUDIO_ONLY_BITRATE : rec.audioBitsPerSecond,
+        },
         meta,
         fileBaseName: fileBase.trim() || null,
       });
@@ -1216,7 +1244,10 @@
         {/if}
       </div>
     {:else}
-      {#if noAudioSelected}
+      {#if noSourceSelected}
+        <!-- 三個全關：無聲影片還算個檔案，空檔案不是 → 直接擋掉，不給「按兩次」 -->
+        <div class="banner warn">{t('noSourceWarn')}</div>
+      {:else if noAudioSelected}
         <div class="banner warn">
           {t('noAudioWarn')}{#if noAudioConfirmed}{t('noAudioWarnAgain')}{/if}
         </div>
@@ -1224,8 +1255,8 @@
       <div class="record-wrap">
         <button
           class="btn primary pill record"
-          disabled={busy || !activeTab}
-          title={t('hintSwitchTab')}
+          disabled={busy || !activeTab || noSourceSelected}
+          title={noSourceSelected ? t('noSourceWarn') : t('hintSwitchTab')}
           onclick={startRecording}
         >
           <span class="rec-dot"></span>
@@ -1260,7 +1291,29 @@
     <section class="card vis">
       <div class="card-head">
         <span class="card-title">{t('audioTitle')}</span>
-        {@render help(`${t('audioTipTab')}\n${t('audioTipMic')}`, 'left')}
+        {@render help(`${t('audioTipVideo')}\n${t('audioTipTab')}\n${t('audioTipMic')}`, 'left')}
+      </div>
+
+      <!-- 分頁影像：關閉即進入純音訊模式（輸出 .m4a）。右側唯讀顯示目前畫質／格式，
+           關閉時改顯示「純音訊 · M4A」，讓使用者不必進設定頁就知道會錄出什麼。 -->
+      <div class="audio-group">
+        <div class="audio-row" class:locked={isRecordingPhase}>
+          <label class="toggle">
+            <input
+              type="checkbox"
+              bind:checked={settings.recording.video.enabled}
+              disabled={!canEditConfig}
+              onchange={scheduleSave}
+            />
+            <span class="box"><svg class="tick" width="11" height="11"><use href="#cap-check"></use></svg></span>
+            {t('videoLabel')}
+          </label>
+          <span class="src-meta" class:off={!settings.recording.video.enabled}>
+            {settings.recording.video.enabled
+              ? `${t(QUALITY_LABEL[quality])} / ${formatLabelNow}`
+              : t('audioOnlyBadge')}
+          </span>
+        </div>
       </div>
 
       <div class="audio-group">
@@ -1716,7 +1769,7 @@
               t(QUALITY_LABEL[quality]),
               qualityOptions,
               (v) => setQuality(v as QualityId),
-              !canEditConfig,
+              !canEditConfig || audioOnly,
             )}
           </div>
           <div class="field">
@@ -1732,9 +1785,14 @@
                 settings.recording.format = v as RecordingFormat;
                 scheduleSave();
               },
-              !canEditConfig,
+              !canEditConfig || audioOnly,
             )}
           </div>
+          {#if audioOnly}
+            <!-- 純音訊模式下這兩個下拉沒有意義。保留在畫面上而不是隱藏——
+                 隱藏會讓卡片在勾選／取消勾選分頁影像時上下跳動。 -->
+            <p class="hint">{t('audioOnlyBadge')}｜{t('audioTipVideo')}</p>
+          {/if}
           <p class="hint">{t('shortcutsHint')}</p>
         </div>
       {/if}
@@ -1745,9 +1803,9 @@
   {#if toast}
     <!-- 需求 2：存檔完成改用 toast，2.4 秒後自動消失 -->
     <div class="toast-wrap">
-      <div class="toast">
+      <div class="toast" title={toastTitle}>
         <svg class="ok-tick" width="15" height="15"><use href="#cap-check"></use></svg>
-        <span>{toast}</span>
+        <span class="toast-text">{toast}</span>
       </div>
     </div>
   {/if}
@@ -2348,6 +2406,21 @@
   .src-icon.off {
     opacity: 0.35;
   }
+  /* 分頁影像列右側的唯讀資訊（畫質／格式，或「純音訊 · M4A」）。
+     min-width:0 + ellipsis：格式名稱在窄語系下不會把勾選框擠掉 */
+  .src-meta {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--muted-fg);
+    transition: opacity 0.2s;
+  }
+  .src-meta.off {
+    opacity: 0.55;
+  }
   .src-icon.rec {
     animation: cap-pulse 1.8s steps(1) infinite;
   }
@@ -2894,6 +2967,13 @@
     font-weight: 500;
     box-shadow: 0 8px 24px rgb(0 0 0 / 0.18), 0 2px 6px rgb(0 0 0 / 0.08);
     animation: cap-toast 0.22s ease-out;
+  }
+  /* 檔名可能長到超出 popup 寬度：截成單行，完整名稱在 .toast 的 title 上 */
+  .toast-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   @keyframes cap-toast {
     from {
