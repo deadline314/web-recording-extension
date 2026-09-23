@@ -11,6 +11,11 @@
     SessionSnapshot,
   } from '@/core/session/types';
   import { handleMessages, send } from '@/messaging/bus';
+  import DriveFolderBrowser from './components/DriveFolderBrowser.svelte';
+  import InfoTip from './components/InfoTip.svelte';
+  import { wantsMicPreview, type PopupView } from './micPreview';
+  import { createLevelProbe, readLevel } from '@/core/audio/levelMeter';
+  import { micDeviceState, type MicAccess } from '@/core/audio/micDevices';
   import {
     LEVELS_PORT,
     type ConnectionStatus,
@@ -27,6 +32,7 @@
     type DictKey,
   } from '@/shared/i18n';
   import { createLogger } from '@/shared/logger';
+  import { REMINDER_KEY, reminderApplies } from '@/shared/meetingReminder';
   import { MAX_RECENT, listRecent, type RecentRecording } from '@/shared/recent';
   import { ensureHostPermission, normalizeBaseUrl, type LinkedFolder } from '@/core/storage/aiDesktop';
   import {
@@ -44,6 +50,9 @@
   } from '@/shared/settings';
 
   const log = createLogger('popup');
+
+  /** 麥克風測試的取樣頻率（~20Hz）：音量條看起來連續，CPU 幾乎為零 */
+  const MIC_PREVIEW_INTERVAL_MS = 50;
 
   /** 語言切換重渲染：t/errorMessage 讀取 localeRev，切換時 +1 觸發整頁更新 */
   let localeRev = $state(0);
@@ -73,11 +82,26 @@
   let levels = $state<LevelsMessage>({ tab: 0, mic: 0 });
   /** idle 時麥克風本地預覽音量（與 port 來的 levels 分開，避免互相覆蓋） */
   let micPreviewLevel = $state(0);
+  /**
+   * 使用者是否按下了「測試麥克風」。
+   * 刻意不持久化，也不跨 popup 記憶：待機時自動開麥克風會讓 macOS 的
+   * Continuity Microphone（iPhone）跳出收音提示——使用者只是打開 popup，並沒有要錄音。
+   * 詳見 docs/design/mic-standby-preview.md
+   */
+  let micPreviewOn = $state(false);
+  /** 測試開不起來時顯示在麥克風那一列的說明（成功或關閉測試就清掉） */
+  let micTestError = $state<string | null>(null);
   /** idle 時分頁音量預覽是否啟動中 */
   let tabPreviewActive = $state(false);
   let tabPreviewStarting = false;
   let micDevices = $state<MediaDeviceInfo[]>([]);
-  let micGranted = $state(false);
+  /**
+   * 麥克風的可用狀態。三態而不是一個布林：沒有授權與「機器上根本沒有麥克風」
+   * 讀到的裝置清單長得一樣，混在一起會讓沒有麥克風的人看到按了也沒用的授權按鈕。
+   * 列舉完成前一律當成未授權（最保守：不會誤開麥克風，也不會誤稱找不到裝置）。
+   */
+  let micAccess = $state<MicAccess>('blocked');
+  const micGranted = $derived(micAccess === 'granted');
   let orphans = $state<OrphanFile[]>([]);
   let activeTab = $state<{ id: number; title: string; url: string } | null>(null);
   let busy = $state(false);
@@ -100,8 +124,8 @@
   /** 選填 client secret（同 ID：存檔即清空、永不回顯）；有 secret → refresh token 長效授權 */
   let clientSecretInput = $state('');
   let noAudioConfirmed = $state(false);
-  /** 主畫面 / 設定頁 */
-  let view = $state<'main' | 'settings'>('main');
+  /** 主畫面 / 設定頁 / 會議提醒（偵測到會議時由 background 自動打開，見 takePendingReminder） */
+  let view = $state<PopupView>('main');
   /** C-4 連線狀態快取（status/get 一次讀取＋status/update 訂閱；popup 不做實際檢查） */
   let connStatus = $state<ConnectionStatus | null>(null);
   /** C-3 補送佇列水位（「⏳ N 部錄影待補上傳」顯示用） */
@@ -270,6 +294,8 @@
     formatSupport = support;
 
     void (async () => {
+      // 會議提醒旗標先開始讀（不擋其他初始化），拿到目前分頁後再比對
+      const reminderRead = takePendingReminder();
       try {
         settings = await loadSettings();
         // 讀不到 = 手上是預設值。這時寫入會清掉既有設定，settings.ts 已擋下寫入，
@@ -287,6 +313,9 @@
           metaMeetingId = extractMeetingId(tab.url);
           fileBase = (tab.title ?? '').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 60);
         }
+        // 由會議提醒自動打開的 popup：只顯示提醒（這種 popup 不能錄影，Chrome 只認使用者親自點圖示）
+        const reminder = await reminderRead;
+        if (reminderApplies(reminder.pending, activeTab?.id, reminder.readAt)) view = 'reminder';
         orphans = await send('background', 'orphan/list', undefined);
         await refreshMicDevices();
         // 主畫面「儲存位置」的連線標示需要 Drive 狀態：一律讀一次（毫秒級快取）
@@ -336,9 +365,21 @@
     else void stopTabPreview();
   });
 
-  // 待機時的麥克風即時音量預覽：主畫面開著才跑，進設定頁/關閉/開錄即釋放（幾乎零成本）
+  /**
+   * 麥克風測試：只有使用者按下測試鈕才開麥克風。
+   *
+   * 條件一不成立（離開主畫面、取消勾選麥克風、開始錄影）就立刻釋放裝置；條件恢復時
+   * 會自動接回去，讓「測試 → 進設定頁換裝置 → 回主畫面繼續測試」不用重按。
+   * 「按下測試」這個意圖本身只活在這一次 popup 開啟期間，關掉再開一律從關閉開始。
+   */
   $effect(() => {
-    const wantPreview = view === 'main' && canEditConfig && settings.recording.mic.enabled && micGranted;
+    const wantPreview = wantsMicPreview({
+      requested: micPreviewOn,
+      view,
+      canEditConfig,
+      micEnabled: settings.recording.mic.enabled,
+      micGranted,
+    });
     const deviceId = settings.recording.mic.deviceId;
     const processing = settings.recording.mic.processing;
     if (wantPreview) void startMicPreview(deviceId, processing);
@@ -438,7 +479,7 @@
     }
   }
 
-  // ---------- 麥克風待機預覽 ----------
+  // ---------- 麥克風測試（使用者按了才開麥克風，見 micPreview.ts） ----------
   let previewCtx: AudioContext | null = null;
   let previewStream: MediaStream | null = null;
   let previewTimer: ReturnType<typeof setInterval> | null = null;
@@ -446,9 +487,10 @@
 
   async function startMicPreview(deviceId: string | null, processing: MicProcessingMode): Promise<void> {
     stopMicPreview();
+    micTestError = null; // 新的一次嘗試：清掉上一次的失敗說明
     const gen = ++previewGen;
     try {
-      // 與錄製共用同一組 constraints：預覽看到的＝錄進去的
+      // 與錄製共用同一組 constraints：測試聽到的＝錄進去的
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
@@ -456,32 +498,41 @@
         },
       });
       if (gen !== previewGen) {
+        // 使用者在授權／開啟裝置的空檔就關掉測試了：立刻還回麥克風，不要留著
         for (const track of stream.getTracks()) track.stop();
         return;
       }
       previewStream = stream;
       previewCtx = new AudioContext();
-      const source = previewCtx.createMediaStreamSource(stream);
-      const analyser = previewCtx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
+      const probe = createLevelProbe(previewCtx);
+      previewCtx.createMediaStreamSource(stream).connect(probe.analyser);
       previewTimer = setInterval(() => {
-        try {
-          analyser.getByteTimeDomainData(buf);
-          let sum = 0;
-          for (let i = 0; i < buf.length; i++) {
-            const v = ((buf[i] ?? 128) - 128) / 128;
-            sum += v * v;
-          }
-          micPreviewLevel = Math.min(1, Math.sqrt(sum / buf.length) * 2.5);
-        } catch {
-          /* ctx 關閉中 */
-        }
-      }, 50);
+        micPreviewLevel = readLevel(probe) ?? 0;
+      }, MIC_PREVIEW_INTERVAL_MS);
+      // 裝置被拔掉／被別的程式搶走：track 會 ended，這時測試已經沒有意義，收掉並說明
+      stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+        if (gen !== previewGen) return; // 已經換一輪了，這是舊 stream 的收尾
+        log.warn('mic preview track ended');
+        failMicPreview();
+      });
     } catch (e) {
+      // 授權被撤回／裝置不在了／被其他程式獨佔：把按鈕彈回來並重讀裝置狀態，
+      // 不然按鈕會停在「測試中」但什麼都沒發生。
       log.warn('mic preview failed', e);
+      failMicPreview();
+      void refreshMicDevices();
     }
+  }
+
+  /**
+   * 測試開不起來或中途斷掉：釋放資源、按鈕彈回、在麥克風那一列說明。
+   * 對使用者來說原因（未授權／裝置不見／被佔用）能做的事都一樣，所以只給一句話，
+   * 詳細的 DOMException 留在 log 裡。
+   */
+  function failMicPreview(): void {
+    stopMicPreview();
+    micPreviewOn = false;
+    micTestError = t('micTestFailed');
   }
 
   function stopMicPreview(): void {
@@ -497,9 +548,33 @@
     }
     previewCtx = null;
     micPreviewLevel = 0;
+    // 這裡刻意不碰 micTestError：failMicPreview 會先呼叫這支再寫訊息，而它把
+    // micPreviewOn 改成 false 又會讓上面的 effect 再停一次——在這裡清掉的話，
+    // 使用者只會看到錯誤訊息閃一下就消失。訊息由「下一次嘗試」或使用者關掉測試時清。
+  }
+
+  /** 麥克風圖示＝測試開關。關掉時順手收掉失敗說明（沒有在測試就沒有要講的事） */
+  function toggleMicTest(): void {
+    micTestError = null;
+    micPreviewOn = !micPreviewOn;
   }
 
   // ---------- helpers ----------
+  /**
+   * 讀出並刪除會議提醒旗標（只用一次：之後使用者自己點圖示打開的 popup 必須是一般模式）。
+   * 讀不到（session storage 不可用等）一律當作沒有——最壞情況是顯示一般畫面，不會擋錄影。
+   */
+  async function takePendingReminder(): Promise<{ pending: unknown; readAt: number }> {
+    try {
+      const got = await chrome.storage.session.get(REMINDER_KEY);
+      const readAt = Date.now();
+      if (got[REMINDER_KEY] !== undefined) await chrome.storage.session.remove(REMINDER_KEY).catch(() => {});
+      return { pending: got[REMINDER_KEY], readAt };
+    } catch {
+      return { pending: undefined, readAt: Date.now() };
+    }
+  }
+
   function toMessage(e: unknown): string {
     if (e && typeof e === 'object' && 'code' in e) {
       return errorMessage((e as { code: string }).code as ErrCode);
@@ -539,21 +614,15 @@
 
   async function refreshMicDevices(): Promise<void> {
     try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      // 去重：濾掉 OS 的「預設/通訊」別名，再以 groupId 去掉同一實體裝置的重複
-      const seen = new Set<string>();
-      micDevices = devices.filter((d) => {
-        if (d.kind !== 'audioinput') return false;
-        if (d.deviceId === 'default' || d.deviceId === 'communications') return false;
-        const key = d.groupId || d.label || d.deviceId;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-      micGranted = micDevices.some((d) => d.label !== '');
-    } catch {
+      const state = micDeviceState(await navigator.mediaDevices.enumerateDevices());
+      micDevices = state.devices;
+      micAccess = state.access;
+    } catch (e) {
+      // 列不出裝置（極少見，權限政策或瀏覽器狀態異常）：當成沒有裝置，
+      // 至少不會叫使用者去按一個按了也沒用的授權按鈕。
+      log.warn('enumerateDevices failed', e);
       micDevices = [];
-      micGranted = false;
+      micAccess = 'none';
     }
   }
 
@@ -584,29 +653,13 @@
   }
 
   // ---------- 歸檔資料夾清單 ----------
-  // Drive：完整 drive scope，列出使用者「我的雲端硬碟」根目錄的資料夾；
+  // Drive：由 DriveFolderBrowser 逐層瀏覽（子資料夾／捷徑／共用雲端硬碟），狀態都在元件內；
   // AI Desktop：只列「由本擴充功能建立」的資料夾（後端範圍隔離，行為不變）。
-  let driveFolders = $state<{ id: string; name: string }[] | null>(null);
   let aiLinkedFolders = $state<LinkedFolder[] | null>(null);
   let folderListLoading = $state(false);
   let folderListError = $state<string | null>(null);
   let newFolderName = $state('');
   let creatingFolder = $state(false);
-
-  async function loadDriveFolders(): Promise<void> {
-    if (folderListLoading) return;
-    folderListLoading = true;
-    folderListError = null;
-    try {
-      const res = await send('background', 'drive/listFolders', undefined, 60_000);
-      driveFolders = res.folders;
-    } catch (e) {
-      driveFolders = [];
-      folderListError = toMessage(e);
-    } finally {
-      folderListLoading = false;
-    }
-  }
 
   async function loadAiLinkedFolders(): Promise<void> {
     if (folderListLoading) return;
@@ -628,14 +681,17 @@
   // 連線設定展開時才載入對應分頁的資料夾清單（快取於 popup 生命週期）
   $effect(() => {
     if (view !== 'settings' || openSection !== 'conn') return;
-    if (connTab === 'drive' && driveConnected && driveFolders === null) void loadDriveFolders();
     if (connTab === 'ai' && aiLinked && aiLinkedFolders === null) void loadAiLinkedFolders();
   });
 
-  function onPickDriveFolder(id: string): void {
-    const f = driveFolders?.find((x) => x.id === id);
-    settings.archive.driveFolderId = id;
-    settings.archive.driveFolderName = f?.name ?? settings.archive.driveFolderName;
+  /**
+   * Drive 歸檔資料夾選定（DriveFolderBrowser 的唯一出口）。只寫這兩個欄位：
+   * id 空字串＝改回預設路徑模式；name 存「顯示路徑」（如「專案 / 2026」），
+   * 主畫面與最近錄製直接顯示它，不需要再查 Drive。
+   */
+  function pickDriveFolder(sel: { id: string; label: string }): void {
+    settings.archive.driveFolderId = sel.id;
+    settings.archive.driveFolderName = sel.label;
     scheduleSave();
   }
 
@@ -644,34 +700,24 @@
     if (f) selectAiFolder(f);
   }
 
-  /** 「建立」：Drive → 在使用者 Drive 根目錄建立；AI Desktop → 後端建立 Drive 資料夾＋KB */
+  /** AI Desktop「建立」：後端建立 Drive 資料夾＋KB（Drive 分頁的建立在 DriveFolderBrowser 內） */
   async function createFolder(): Promise<void> {
     const name = newFolderName.trim();
     if (!name || creatingFolder) return;
     creatingFolder = true;
     folderListError = null;
     try {
-      if (connTab === 'ai') {
-        const folder = await send(
-          'background',
-          'aidesktop/createFolder',
-          { baseUrl: settings.archive.aiDesktop.baseUrl, name },
-          120_000,
-        );
-        aiLinkedFolders = [...(aiLinkedFolders ?? []), folder];
-        selectAiFolder(folder);
-      } else {
-        const folder = await send('background', 'drive/createFolder', { name }, 60_000);
-        if (!driveFolders?.some((f) => f.id === folder.id)) {
-          driveFolders = [...(driveFolders ?? []), folder].sort((a, b) => a.name.localeCompare(b.name));
-        }
-        settings.archive.driveFolderId = folder.id;
-        settings.archive.driveFolderName = folder.name;
-        scheduleSave();
-      }
+      const folder = await send(
+        'background',
+        'aidesktop/createFolder',
+        { baseUrl: settings.archive.aiDesktop.baseUrl, name },
+        120_000,
+      );
+      aiLinkedFolders = [...(aiLinkedFolders ?? []), folder];
+      selectAiFolder(folder);
       newFolderName = '';
     } catch (e) {
-      folderListError = connTab === 'ai' ? aiErrMessage(e) : toMessage(e);
+      folderListError = aiErrMessage(e);
     } finally {
       creatingFolder = false;
     }
@@ -786,7 +832,6 @@
     try {
       await send('background', 'drive/setClientId', { clientId: null });
       await refreshDriveStatus();
-      driveFolders = null;
       // Drive 斷線後雲端目的地不再可用：退回本機，避免錄完才發現傳不上去
       if (archiveDest !== 'local') await applyArchiveDest('local');
     } catch (e) {
@@ -833,8 +878,8 @@
     } else if (!driveStatus?.configured && !driveStatus?.hasCustomId) {
       return; // 沒 client ID 也沒內建設定：按了也沒用
     }
+    // 換帳號／換專案：資料夾瀏覽器只在連線後才掛上，重新掛上時快取自然是空的
     await connectDrive();
-    driveFolders = null; // 換帳號/換專案：資料夾清單重新載入
   }
 
   /** Client Secret 列的「授權」：存 secret 後必須再互動授權一次才能拿到 refresh token */
@@ -876,6 +921,9 @@
     }
     busy = true;
     uiError = null;
+    // 測試用的麥克風在這裡就還回去：錄製會自己重新取得裝置，沒必要讓兩邊同時持有
+    // （在 macOS 上那等於讓 iPhone 的收音提示閃兩次）
+    micPreviewOn = false;
     try {
       await saveSettings($state.snapshot(settings));
       const rec = $state.snapshot(settings).recording;
@@ -992,6 +1040,25 @@
   const backendError = $derived(snapshot?.lastError ?? null);
   /** 自動停止（分頁關閉／靜音逾時）：檔案已完整存檔，是提示不是錯誤 → 黃色而非紅色 */
   const noticeOnly = $derived(!uiError && !!backendError && isAutoStopCode(backendError.code));
+
+  /**
+   * 編碼器錯誤時可以改用的 WebM 格式；已經在用 WebM、或沒有任何 WebM 可用時為 null。
+   * 優先 VP9：它跟 H.264 走完全不同的編碼路徑，是這類錯誤最穩的退路。
+   */
+  const WEBM_RECOVERY_ORDER: RecordingFormat[] = ['webm-vp9', 'webm-vp8', 'webm-h264', 'webm-av1'];
+  const webmRecovery = $derived.by<RecordingFormat | null>(() => {
+    if (uiError || backendError?.code !== 'RECORDER_ERROR') return null;
+    if (settings.recording.format.startsWith('webm')) return null;
+    return WEBM_RECOVERY_ORDER.find((f) => formatSupport[f]) ?? null;
+  });
+
+  async function switchToWebm(): Promise<void> {
+    const format = webmRecovery;
+    if (!format) return;
+    settings.recording.format = format;
+    await saveSettings($state.snapshot(settings));
+    await dismissError();
+  }
   const degraded = $derived(snapshot?.stats?.degraded ?? []);
 
   // ---- 音訊來源圖示的「有聲」偵測：沿用既有 levels／預覽管線，超過門檻圖示亮起 ----
@@ -1000,6 +1067,20 @@
     settings.recording.tabAudio.enabled && (isRecordingPhase || tabPreviewActive) && levels.tab > 0.02,
   );
   const micLive = $derived(settings.recording.mic.enabled && micGranted && micLevelNow > 0.02);
+  /**
+   * 麥克風圖示（＝測試開關）的 hover 說明。
+   * 三種狀態各講各的：沒勾選時說要先勾選（不然停用的按鈕配「點一下測試」很奇怪）、
+   * 測試中說再點一次會釋放、其餘說清楚「按下去才會開麥克風」。
+   */
+  const micTestTip = $derived(
+    !settings.recording.mic.enabled
+      ? t('micTestNeedsMic')
+      : micAccess === 'none'
+        ? t('micNoDevice')
+        : micPreviewOn
+          ? t('micTestStop')
+          : t('micTestTip'),
+  );
 
   // ---- 目的地 façade：本機／Google Drive／AI Desktop ↔ 機制開關 ----
   // 底層 settings schema 完全不動；「儲存位置」下拉走同一條寫入路徑。
@@ -1108,10 +1189,11 @@
     formatOptions.find((o) => o.value === settings.recording.format)?.label ?? '',
   );
 
-  const driveFolderOptions = $derived<DdOption[]>(
-    (driveFolders ?? []).map((f) => ({ value: f.id, label: f.name })),
+  /** 未選資料夾＝預設路徑模式（BSOS Record/<專案>）：直接寫出會存到哪，而不是「請選擇」 */
+  const driveDefaultLabel = $derived(t('driveDefaultFolder', localFolder));
+  const driveFolderLabel = $derived(
+    settings.archive.driveFolderId ? settings.archive.driveFolderName || settings.archive.driveFolderId : driveDefaultLabel,
   );
-  const driveFolderLabel = $derived(settings.archive.driveFolderName || t('pickFolderNone'));
 
   const aiFolderOptions = $derived<DdOption[]>(
     (aiLinkedFolders ?? []).map((f) => ({ value: f.folder_id, label: `${f.folder_name}（${f.kb_name}）` })),
@@ -1134,6 +1216,13 @@
     <symbol id="cap-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
     <symbol id="cap-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="cap-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></symbol>
+    <symbol id="cap-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17L17 7"/><path d="M8 7h9v9"/></symbol>
+    <symbol id="cap-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="cap-shortcut" viewBox="0 0 24 24"><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H2"/><path d="m8 16 3-3-3-3"/><path d="M2 16v-1a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="cap-drive" viewBox="0 0 24 24"><path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01"/><path d="M10 16h.01"/></symbol>
+    <symbol id="cap-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="cap-undo" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+    <symbol id="cap-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></symbol>
     <symbol id="cap-pause" viewBox="0 0 24 24"><path d="M8.5 4v16"/><path d="M15.5 4v16"/></symbol>
     <symbol id="cap-play" viewBox="0 0 24 24"><path d="M7 4l12 8-12 8V4z"/></symbol>
     <symbol id="cap-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></symbol>
@@ -1174,6 +1263,14 @@
         <span>{uiError ?? errorMessage((backendError?.code ?? 'UNKNOWN') as ErrCode)}</span>
         <button class="link" onclick={dismissError}>{t('gotIt')}</button>
       </div>
+      <!-- 編碼器錯誤跟「裝置 × 格式」的組合有關，實務上換成 WebM 就錄得起來。
+           把這條唯一有效的自救路徑放在錯誤旁邊，不要讓人自己去設定頁翻。 -->
+      {#if webmRecovery}
+        <p class="hint recover-row">
+          <span>{t('recorderErrorHint')}</span>
+          <button class="btn outline sm" onclick={switchToWebm}>{t('switchToWebm')}</button>
+        </p>
+      {/if}
     {/if}
 
     {#if orphans.length > 0 && canEditConfig}
@@ -1203,7 +1300,7 @@
           <span class="stats-right">
             <span class="size">{formatSize(snapshot?.stats?.bytesWritten ?? 0)}</span>
             <!-- 靜音自動停止的功能引導：只在錄製中出現，資訊點就在計時器旁 -->
-            {@render help(t('silenceHint', SILENCE_TIMEOUT_MIN, SILENCE_GRACE_MIN), 'right')}
+            <InfoTip text={t('silenceHint', SILENCE_TIMEOUT_MIN, SILENCE_GRACE_MIN)} />
           </span>
         </div>
         {#if degraded.includes('MIC_FAILED')}<div class="chip">{t('chipMicFailed')}</div>{/if}
@@ -1287,11 +1384,13 @@
       <div class="pending-note">{t('pendingUploads', queueInfo?.pendingUploads ?? 0)}</div>
     {/if}
 
-    <!-- 音訊：開關在上、音量緊接在下（需求 10）。vis：卡內有 tooltip，不能裁切 -->
+    <!-- 音訊：開關在上、音量緊接在下（需求 10） -->
     <section class="card vis">
       <div class="card-head">
         <span class="card-title">{t('audioTitle')}</span>
-        {@render help(`${t('audioTipVideo')}\n${t('audioTipTab')}\n${t('audioTipMic')}`, 'left')}
+        <InfoTip
+          text={`${t('audioTipVideo')}\n${t('audioTipTab')}\n${t('audioTipMic')}\n${t('audioTipMicTest')}`}
+        />
       </div>
 
       <!-- 分頁影像：關閉即進入純音訊模式（輸出 .m4a）。右側唯讀顯示目前畫質／格式，
@@ -1365,14 +1464,27 @@
             <span class="box"><svg class="tick" width="11" height="11"><use href="#cap-check"></use></svg></span>
             {t('micLabel')}
           </label>
-          <svg
-            class="src-icon"
-            class:live={micLive}
-            class:off={!settings.recording.mic.enabled}
-            class:rec={isRecordingPhase && settings.recording.mic.enabled}
-            width="16"
-            height="16"
-          ><use href="#cap-mic"></use></svg>
+          <!-- 音量圖示同時是「測試麥克風」的開關：待機時不開麥克風，按了才開（見 micPreview.ts）。
+               分頁音訊那一列的同位置是唯讀圖示——分頁聲音不需要借用任何實體裝置。 -->
+          <button
+            class="src-icon-btn"
+            type="button"
+            disabled={!canEditConfig || !settings.recording.mic.enabled || !micGranted}
+            aria-pressed={micPreviewOn}
+            aria-label={micTestTip}
+            title={micTestTip}
+            onclick={toggleMicTest}
+          >
+            <svg
+              class="src-icon"
+              class:testing={micPreviewOn}
+              class:live={micLive}
+              class:off={!settings.recording.mic.enabled}
+              class:rec={isRecordingPhase && settings.recording.mic.enabled}
+              width="16"
+              height="16"
+            ><use href="#cap-mic"></use></svg>
+          </button>
         </div>
         <div class="vol-row" class:muted-block={!settings.recording.mic.enabled}>
           <input
@@ -1388,7 +1500,13 @@
           />
           <span class="gain-val">{Math.round(settings.recording.mic.gain * 100)}%</span>
         </div>
-        {#if settings.recording.mic.enabled && !micGranted}
+        {#if micTestError}
+          <p class="hint mic-test-error">{micTestError}</p>
+        {/if}
+        <!-- 沒有裝置 ≠ 沒有授權：沒有麥克風時給的授權按鈕按了也不會有裝置出現 -->
+        {#if settings.recording.mic.enabled && micAccess === 'none'}
+          <p class="hint">{t('micNoDevice')}</p>
+        {:else if settings.recording.mic.enabled && micAccess === 'blocked'}
           <div class="grant-row">
             <button class="btn outline sm" onclick={requestMicPermission}>{t('grantMic')}</button>
           </div>
@@ -1420,6 +1538,27 @@
         </div>
       {/if}
     </div>
+  {:else if view === 'reminder'}
+    <!-- ═══════════ 會議提醒（偵測到會議頁時由 background 自動打開） ═══════════
+         只做兩件事：告訴使用者正在會議中、引導點右上角圖示開始錄影（repo owner 2026-09-15 定案，刻意簡潔）。
+         不放錄影按鈕：Chrome 只允許使用者親自點工具列圖示後才擷取分頁，openPopup 打開的 popup
+         不算（Chrome 152 實測，docs/design/meeting-reminder-popup.md）。點圖示打開的就是一般 popup。 -->
+    <header class="app-header">
+      <img
+        class="brand-logo"
+        src={effectiveTheme === 'dark' ? '/img/bsos_record_dark.svg' : '/img/bsos_record.svg'}
+        alt="BSOS RECORD"
+      />
+    </header>
+    <p class="reminder-title" role="status">
+      {t('reminderTitle')}
+      <InfoTip text={t('reminderWhy')} />
+    </p>
+    <div class="reminder-step">
+      <img class="reminder-icon" src="/icon/48.png" alt="" width="28" height="28" />
+      <p class="reminder-step-text">{t('reminderStep')}</p>
+      <svg class="ico reminder-arrow" width="18" height="18" aria-hidden="true"><use href="#cap-arrow-up-right"></use></svg>
+    </div>
   {:else}
     <!-- ═══════════ 設定頁 ═══════════ -->
     <header class="app-header">
@@ -1447,7 +1586,7 @@
       <div class="field">
         <p class="field-label">
           {t('storageLocationLabel')}
-          {@render help(t('storageLocationHint'), 'left')}
+          <InfoTip text={t('storageLocationHint')} />
         </p>
         <!-- 錄影中鎖定：存檔目的地是在 finalize 當下才讀設定的，
              中途改掉會讓這支錄影跑到使用者沒預期的地方 -->
@@ -1469,9 +1608,9 @@
       <div class="field">
         <p class="field-label">
           {t('micDeviceLabel')}
-          {@render help(t('micDeviceHint'), 'left')}
+          <InfoTip text={t('micDeviceHint')} />
         </p>
-        {#if micGranted}
+        {#if micAccess === 'granted'}
           {@render dropdown(
             'device',
             micLabelNow,
@@ -1482,6 +1621,8 @@
             },
             !canEditConfig,
           )}
+        {:else if micAccess === 'none'}
+          <p class="hint">{t('micNoDevice')}</p>
         {:else}
           <button class="btn outline sm" onclick={requestMicPermission}>{t('grantMic')}</button>
         {/if}
@@ -1490,7 +1631,7 @@
       <div class="field">
         <p class="field-label">
           {t('themeLabel')}
-          {@render help(t('themeHint'), 'left')}
+          <InfoTip text={t('themeHint')} />
         </p>
         {@render dropdown(
           'theme',
@@ -1507,7 +1648,7 @@
       <div class="field">
         <p class="field-label">
           {t('languageLabel')}
-          {@render help(t('languageHint'), 'left')}
+          <InfoTip text={t('languageHint')} />
         </p>
         {@render dropdown(
           'lang',
@@ -1563,7 +1704,7 @@
             <div class="field">
               <p class="field-label">
                 Client ID
-                {@render help(t('customClientIdHint'), 'right')}
+                <InfoTip text={t('customClientIdHint')} />
               </p>
               <div class="cred-row">
                 {#if driveStatus?.hasCustomId}
@@ -1599,7 +1740,7 @@
             <div class="field">
               <p class="field-label">
                 Client Secret (Optional)
-                {@render help(t('clientSecretHint'), 'right')}
+                <InfoTip text={t('clientSecretHint')} />
               </p>
               <div class="cred-row" class:step-locked={!driveConnected} title={!driveConnected ? t('needClientIdFirst') : ''}>
                 {#if driveStatus?.hasCustomSecret}
@@ -1630,30 +1771,22 @@
             </div>
 
             {#if driveConnected}
-              <!-- 需求 6：連線後出現歸檔資料夾；此設定＝「儲存位置」下方顯示的路徑 -->
+              <!-- 需求 6：連線後出現歸檔資料夾；此設定＝「儲存位置」下方顯示的路徑。
+                   逐層瀏覽子資料夾／捷徑／共用雲端硬碟，建立資料夾也在瀏覽器內（在目前這一層建立） -->
               <div class="field">
                 <p class="field-label">
                   {t('archiveFolderLabel')}
-                  {@render help(t('aiDesktopScopedInfo'), 'right')}
-                  {#if folderListLoading}<span class="mini-spin" aria-hidden="true"></span>{/if}
+                  <InfoTip text={t('driveFolderHint', localFolder)} />
                 </p>
-                {@render dropdown('archfolder', driveFolderLabel, driveFolderOptions, onPickDriveFolder, false)}
-                <div class="cred-row">
-                  <input
-                    class="text pill-input"
-                    placeholder={t('newFolderPh')}
-                    bind:value={newFolderName}
-                    disabled={creatingFolder}
-                    onkeydown={(e) => e.key === 'Enter' && createFolder()}
-                  />
-                  <button class="btn outline sm" disabled={creatingFolder || !newFolderName.trim()} onclick={createFolder}>
-                    {creatingFolder ? t('aiDesktopCreating') : t('createBtn')}
-                  </button>
-                </div>
+                <DriveFolderBrowser
+                  rev={localeRev}
+                  selectedId={settings.archive.driveFolderId}
+                  currentLabel={driveFolderLabel}
+                  defaultLabel={driveDefaultLabel}
+                  onpick={pickDriveFolder}
+                  onauthchange={refreshDriveStatus}
+                />
               </div>
-            {/if}
-            {#if folderListError}
-              <p class="notice">{folderListError}</p>
             {/if}
           {:else if !driveConnected}
             <!-- 需求 7：Drive 未連線時不能設定 AI Desktop -->
@@ -1662,7 +1795,7 @@
             <div class="field">
               <p class="field-label">
                 {t('aiUrlLabel')}
-                {@render help(t('aiDesktopInfo'), 'right')}
+                <InfoTip text={t('aiDesktopInfo')} />
               </p>
               <div class="cred-row">
                 {#if aiLinked}
@@ -1692,7 +1825,7 @@
               <div class="field">
                 <p class="field-label">
                   {t('archiveFolderLabel')}
-                  {@render help(t('aiDesktopScopedInfo'), 'right')}
+                  <InfoTip text={t('aiDesktopScopedInfo')} />
                   {#if folderListLoading || creatingFolder}
                     <span class="link-progress"><span class="mini-spin"></span>{t('linkingShort')}</span>
                   {/if}
@@ -1734,7 +1867,7 @@
             <input type="checkbox" bind:checked={settings.meetingPrompt.enabled} onchange={scheduleSave} />
             <span class="box"><svg class="tick" width="11" height="11"><use href="#cap-check"></use></svg></span>
             {t('promptEnable')}
-            {@render help(t('promptHint'), 'right')}
+            <InfoTip text={t('promptHint')} />
           </label>
           <textarea
             class="patterns"
@@ -1762,7 +1895,7 @@
           <div class="field">
             <p class="field-label">
               {t('qualityLabel')}
-              {@render help(t('qualityHint'), 'right')}
+              <InfoTip text={t('qualityHint')} />
             </p>
             {@render dropdown(
               'quality',
@@ -1775,7 +1908,7 @@
           <div class="field">
             <p class="field-label">
               {t('formatLabel')}
-              {@render help(t('formatHint'), 'right')}
+              <InfoTip text={t('formatHint')} />
             </p>
             {@render dropdown(
               'fmt',
@@ -1810,25 +1943,6 @@
     </div>
   {/if}
 </main>
-
-{#snippet help(text: string, align: 'left' | 'right')}
-  <!-- 說明用的資訊點。做成 <button> 而非 <span>：滑鼠 hover 與鍵盤 focus
-       都看得到說明，螢幕閱讀器也讀得到 aria-label。它不執行任何動作，
-       所以吃掉 click（在 <label> 裡才不會順手切到旁邊的勾選框）。 -->
-  <button
-    type="button"
-    class="tip"
-    class:right={align === 'right'}
-    aria-label={text}
-    onclick={(e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    }}
-  >
-    <svg class="info" width="12" height="12" aria-hidden="true"><use href="#cap-info"></use></svg>
-    <span class="tip-body">{text}</span>
-  </button>
-{/snippet}
 
 {#snippet dropdown(id: string, label: string, options: DdOption[], pick: (v: string) => void, disabled: boolean)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -2365,6 +2479,15 @@
   .grant-row {
     display: flex;
   }
+  /* 錯誤橫幅底下的自救動作：說明與按鈕同一行，窄語系下按鈕自動換到下一行 */
+  .recover-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: -4px 0 0;
+    padding: 0 2px;
+  }
   .slider {
     -webkit-appearance: none;
     appearance: none;
@@ -2399,6 +2522,42 @@
     flex-shrink: 0;
     color: var(--muted-fg);
     transition: color 0.2s;
+  }
+  /* 麥克風測試的觸發鈕。旁邊分頁音訊那顆是唯讀圖示，所以這顆要看得出「可以點」：
+     留一圈內距讓 hover 的底色撐得出來，游標與焦點框照一般按鈕。 */
+  .src-icon-btn {
+    display: flex;
+    margin: -4px; /* 內距不佔版面：視覺位置與唯讀圖示對齊 */
+    padding: 4px;
+    background: none;
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .src-icon-btn:hover:not(:disabled) {
+    background: var(--menu-hover);
+  }
+  /* 按下狀態要跟單純 hover 分得開：兩者底色同一個色票，所以多一圈內描邊 */
+  .src-icon-btn[aria-pressed='true'] {
+    background: var(--primary-subtle);
+    box-shadow: inset 0 0 0 1px var(--primary);
+  }
+  .src-icon-btn:disabled {
+    cursor: default;
+  }
+  .src-icon-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  /* 測試開著但還沒有聲音：也要看得出「麥克風正在測試中」，不然使用者會以為沒點到 */
+  .src-icon.testing {
+    color: var(--primary);
+  }
+  .mic-test-error {
+    margin: 2px 0 0;
+    padding-left: 2px;
+    color: var(--danger);
   }
   .src-icon.live {
     color: var(--success);
@@ -2874,59 +3033,44 @@
     padding-left: 12px;
   }
 
-  /* ═══════ info tooltip（純 CSS：hover 或鍵盤 focus 都看得到） ═══════ */
-  .tip {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-    border: none;
-    background: none;
-    padding: 0;
+  /* ═══════ 會議提醒（自動打開的 popup） ═══════ */
+  .reminder-title {
     margin: 0;
-    cursor: help;
-    color: inherit;
-    font: inherit;
-    line-height: 0;
-  }
-  .tip:focus-visible {
-    outline: 2px solid #ff6262;
-    outline-offset: 2px;
-    border-radius: var(--radius-full);
-  }
-  .info {
-    display: block;
-    color: var(--icon-info);
-  }
-  .tip-body {
-    position: absolute;
-    top: calc(100% + 6px);
-    left: -6px;
-    z-index: 40;
-    width: max-content;
-    max-width: 250px;
-    padding: 8px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1.35;
     color: var(--fg);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    font-weight: 400;
-    line-height: 1.5;
-    text-align: left;
-    /* 兩行提示以 \n 傳入，這裡才排得開 */
-    white-space: pre-line;
-    box-shadow: 0 8px 24px rgb(0 0 0 / 0.12), 0 2px 6px rgb(0 0 0 / 0.06);
-    pointer-events: none;
-    display: none;
   }
-  .tip.right .tip-body {
-    left: auto;
-    right: -6px;
+  /* 引導框放在一般 popup「開始錄製」按鈕的位置與份量，但它是說明不是按鈕（不能錄，見 template 註解） */
+  .reminder-step {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
+    border-radius: var(--radius-lg);
+    background: var(--primary-subtle);
+    color: var(--fg);
   }
-  .tip:hover .tip-body,
-  .tip:focus-visible .tip-body {
+  .reminder-icon {
+    flex-shrink: 0;
     display: block;
+    border-radius: var(--radius-sm);
+  }
+  .reminder-step-text {
+    margin: 0;
+    flex: 1;
+    min-width: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.5;
+  }
+  .reminder-arrow {
+    flex-shrink: 0;
+    align-self: flex-start;
+    color: var(--primary);
   }
 
   /* ═══════ 渲染錯誤保底 ═══════ */

@@ -20,6 +20,10 @@ export type ErrCode =
   | 'DRIVE_NOT_CONFIGURED'
   | 'DRIVE_AUTH_FAILED'
   | 'DRIVE_UPLOAD_FAILED'
+  /** 資料夾（或捷徑的目標）已不存在，或使用者已沒有存取權限 */
+  | 'DRIVE_TARGET_UNAVAILABLE'
+  /** 授權的 scope 不足以瀏覽使用者的資料夾（1.7.0 期間連結的帳號），需要重新授權一次 */
+  | 'DRIVE_SCOPE_UPGRADE'
   | 'TAB_CLOSED'
   | 'SILENCE_TIMEOUT'
   | 'MEETING_ENDED'

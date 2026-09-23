@@ -25,6 +25,7 @@ import {
 } from '@/core/auth/DriveAuth';
 import { baseMimeType, fileExtensionFor } from '@/core/recording/codec';
 import { DriveClient } from '@/core/storage/drive/DriveClient';
+import { LIST_SHARED_DRIVES, LIST_SHARED_WITH_ME } from '@/core/storage/drive/driveEntries';
 import { drainIngestQueue, enqueueIngest, pendingIngestCount } from '@/core/storage/ingestQueue';
 import { drainUploadQueue, enqueueUpload, pendingUploadCount, pendingUploadFileNames } from '@/core/storage/uploadQueue';
 import { deleteRecordingFile, getRecordingFile, listRecordingFiles } from '@/core/storage/opfsUtil';
@@ -35,6 +36,7 @@ import type { ConnectionStatus, QueueStatus } from '@/messaging/protocol';
 import { AppError, serializeError, type ErrCode, type SerializedError } from '@/shared/errors';
 import { createLogger } from '@/shared/logger';
 import { setLocale, t } from '@/shared/i18n';
+import { REMINDER_KEY, type PendingReminder } from '@/shared/meetingReminder';
 import { addRecent } from '@/shared/recent';
 import { clearSecret, loadSecret, saveSecret } from '@/shared/secrets';
 import { loadSettings } from '@/shared/settings';
@@ -885,14 +887,30 @@ export default defineBackground(() => {
       // 切換授權流程（implicit ↔ code flow）：舊 token / refresh token 全部作廢
       await resetDriveWebAuth();
     },
-    // 檔案儲存位置＝Google Drive 的資料夾下拉清單（完整 drive scope）
-    'drive/listFolders': async () => {
+    // 設定 → 連線設定 → Google Drive → 歸檔資料夾的瀏覽器（docs/design/drive-folder-browser.md）。
+    // 每個請求先確認 scope：1.7.0 期間連結的帳號只有 drive.file，清單會「安靜地」少一大半。
+    'drive/listChildren': async ({ parent, driveId, pageToken }) => {
       const drive = new DriveClient();
-      return { folders: await drive.listFolders() };
+      await drive.ensureBrowseScope();
+      if (parent === LIST_SHARED_DRIVES) return drive.listSharedDrives(pageToken);
+      if (parent === LIST_SHARED_WITH_ME) return drive.listSharedWithMe(pageToken);
+      return drive.listChildren(parent, { driveId, pageToken });
     },
-    'drive/createFolder': async ({ name }) => {
+    'drive/resolveShortcut': async ({ targetId }) => {
       const drive = new DriveClient();
-      return drive.createRootFolder(name);
+      await drive.ensureBrowseScope();
+      return drive.resolveShortcut(targetId);
+    },
+    'drive/createFolder': async ({ name, parentId }) => {
+      const drive = new DriveClient();
+      await drive.ensureBrowseScope();
+      return drive.createFolder(name, parentId);
+    },
+    'drive/reauthorize': async () => {
+      await new DriveAuth().reauthorize();
+      // 與 drive/connect 相同：授權更新後補上傳＋刷新狀態快取（不阻塞回應）
+      void drainUploads(true, 'drive-reauthorize');
+      void refreshConnectionState('drive-reauthorize');
     },
     'aidesktop/folders': async ({ baseUrl }) => {
       // 一次性設定流程：health 驗證網址 → 互動式取 token → 拉已連動資料夾。
@@ -938,6 +956,8 @@ export default defineBackground(() => {
       }
       if (promptedTabs.get(tabId) === matched) return;
       promptedTabs.set(tabId, matched);
+      // 優先彈出提醒 popup；開不出來（瀏覽器不在前景、分頁不是使用中分頁、Chrome 拒絕）才發系統通知
+      if (await openReminderPopup(tabId)) return;
       await chrome.notifications.create(`${MEETING_NOTIF_PREFIX}${tabId}`, {
         type: 'basic',
         iconUrl: chrome.runtime.getURL('/icon/128.png'),
@@ -947,6 +967,34 @@ export default defineBackground(() => {
       });
     } catch (e) {
       log.warn('meeting prompt failed', e);
+    }
+  }
+
+  /**
+   * 以「提醒模式」打開 popup（docs/design/meeting-reminder-popup.md）。
+   *
+   * 提醒模式沒有錄影按鈕：openPopup 打開的 popup 不算使用者啟動擴充功能，Chrome 不允許它
+   * 擷取分頁（Chrome 152 實測）。它只負責引導使用者點工具列圖示——點下去打開的才是能錄影的 popup。
+   *
+   * 前提：分頁是所在視窗的使用中分頁，而且視窗在前景。否則 popup 會開在別的分頁上，
+   * 或根本開不出來。實測偶爾仍會回「Failed to open popup」，所以失敗一律回 false 讓呼叫端改發通知。
+   * 失敗時旗標要收回，免得使用者 10 秒內自己點圖示時被當成提醒模式。
+   *
+   * @param requireFocus 通知被點擊時視窗剛被帶到前景，focused 狀態可能還沒更新，不檢查
+   */
+  async function openReminderPopup(tabId: number, requireFocus = true): Promise<boolean> {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (!tab.active) return false;
+      if (requireFocus && !(await chrome.windows.get(tab.windowId)).focused) return false;
+      const pending: PendingReminder = { tabId, at: Date.now() };
+      await chrome.storage.session.set({ [REMINDER_KEY]: pending });
+      await chrome.action.openPopup({ windowId: tab.windowId });
+      return true;
+    } catch (e) {
+      log.info('reminder popup unavailable — falling back', e);
+      await chrome.storage.session.remove(REMINDER_KEY).catch(() => {});
+      return false;
     }
   }
 
@@ -979,10 +1027,10 @@ export default defineBackground(() => {
         await chrome.notifications.clear(notifId);
         const tab = await chrome.tabs.update(tabId, { active: true });
         if (tab?.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
-        // Chrome 較新版本支援由通知手勢開啟 popup；不支援就讓使用者點工具列圖示
-        await (chrome.action as unknown as { openPopup?: () => Promise<void> }).openPopup?.();
+        // 帶回分頁後同樣以提醒模式打開 popup（引導點圖示）；開不出來就停在分頁上，通知文案已說明下一步
+        await openReminderPopup(tabId, false);
       } catch {
-        /* openPopup 不可用等情況：使用者點工具列圖示即可 */
+        /* 分頁已關閉等情況：通知已清掉，不需要其他處理 */
       }
     })();
   });

@@ -12,6 +12,7 @@ import type {
   SessionSnapshot,
 } from '@/core/session/types';
 import type { SerializedError } from '@/shared/errors';
+import type { DriveEntry, DriveEntryPage, ListId } from '@/core/storage/drive/driveEntries';
 
 export type Target = 'background' | 'offscreen' | 'popup';
 
@@ -89,16 +90,24 @@ export interface BackgroundRequests {
   'drive/setClientId': { payload: { clientId: string | null }; response: void };
   /** 儲存（加密）/清除（null）選填的 client secret（啟用 refresh token 長效授權） */
   'drive/setClientSecret': { payload: { clientSecret: string | null }; response: void };
-  /** Drive：列出使用者「我的雲端硬碟」根目錄下的資料夾（檔案儲存位置＝Google Drive 的下拉清單） */
-  'drive/listFolders': {
-    payload: void;
-    response: { folders: { id: string; name: string }[] };
+  /**
+   * Drive 歸檔資料夾瀏覽器：列出一層（分頁）。
+   * parent 是資料夾 id（我的雲端硬碟根＝'root'、共用雲端硬碟根＝drive id），
+   * 或兩個清單層之一（共用雲端硬碟清單／與我共用）。driveId：父資料夾所在的共用雲端硬碟。
+   */
+  'drive/listChildren': {
+    payload: { parent: string | ListId; driveId?: string | null; pageToken?: string | null };
+    response: DriveEntryPage;
   };
-  /** Drive：在「我的雲端硬碟」根目錄建立資料夾（同名既有則直接沿用），回傳可直接選用的項目 */
+  /** Drive：捷徑 → 目標資料夾（進入捷徑時才解析） */
+  'drive/resolveShortcut': { payload: { targetId: string }; response: DriveEntry };
+  /** Drive：在 parentId 底下建立資料夾（同名既有則沿用；省略＝我的雲端硬碟根） */
   'drive/createFolder': {
-    payload: { name: string };
-    response: { id: string; name: string };
+    payload: { name: string; parentId?: string };
+    response: DriveEntry;
   };
+  /** Drive：重新跳同意畫面取得完整 scope（DRIVE_SCOPE_UPGRADE 的出口；取消時既有授權不動） */
+  'drive/reauthorize': { payload: void; response: void };
   /** AI Desktop：驗證網址＋取得「已連動 KB 的 Drive 資料夾」清單（token 由 background 取得） */
   'aidesktop/folders': {
     payload: { baseUrl: string };

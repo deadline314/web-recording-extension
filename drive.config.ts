@@ -12,6 +12,12 @@
 export const DRIVE_CLIENT_ID = 'REPLACE_ME.apps.googleusercontent.com';
 
 /**
- * drive.file：最小權限——只能存取「本擴充功能自己建立」的檔案與資料夾。
+ * 完整 drive scope（自 1.5.0 起）：「儲存位置＝Google Drive」要能瀏覽並選用使用者自己的
+ * 資料夾、子資料夾、捷徑與共用雲端硬碟；drive.file 只看得到本擴充功能建立過的資料夾。
+ *
+ * ⚠️ 1.7.0 曾誤把這裡退回 drive.file 出貨，1.7.1 還原（repo owner 2026-09-15 確認）。
+ * 那段期間連結的帳號由 DriveAuth.grantedScope() 偵測並引導重新授權一次，
+ * 見 docs/design/drive-folder-browser.md。
+ * 完整 drive 屬 Google 的受限 scope，對外發佈前需依 Google 當下規則完成 OAuth 驗證。
  */
-export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+export const DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive'];

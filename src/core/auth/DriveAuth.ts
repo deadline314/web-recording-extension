@@ -31,6 +31,7 @@ export const DRIVE_REFRESH_TOKEN_SECRET = 'driveRefreshToken';
 
 const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
+const TOKENINFO_ENDPOINT = 'https://oauth2.googleapis.com/tokeninfo';
 /** token endpoint 請求逾時（避免網路異常時無限懸置佇列） */
 const TOKEN_REQUEST_TIMEOUT_MS = 15_000;
 /** 過期前 60 秒視為失效 */
@@ -39,12 +40,15 @@ const EXPIRY_MARGIN_S = 60;
 interface CachedToken {
   token: string;
   expiresAt: number;
+  /** 授權到的 scope（空白分隔）；1.7.1 以前寫入的快取沒有這個欄位 */
+  scope?: string;
 }
 
 interface TokenResponse {
   access_token?: string;
   expires_in?: number;
   refresh_token?: string;
+  scope?: string;
   error?: string;
   error_description?: string;
 }
@@ -99,6 +103,71 @@ export class DriveAuth {
   async invalidate(token: string): Promise<void> {
     await chrome.storage.session.remove(TOKEN_CACHE_KEY).catch(() => {});
     if (this.#manifest.isConfigured()) await this.#manifest.invalidate(token);
+  }
+
+  /**
+   * 目前 token 實際授權到的 scope（空白分隔）；null＝無從得知，呼叫端不應據此擋功能。
+   *
+   * 為什麼需要：續期（refresh token／靜默 implicit）沿用的是**當初同意過的** scope，
+   * 程式要求的 scope 變大時不會自動升級。這種 token 呼叫 Drive API 不一定報錯，
+   * 可能只是「安靜地」少回資料（drive.file 列資料夾只列本擴充功能建立的），
+   * 所以要主動比對，見 driveEntries.hasFullDriveScope。
+   *
+   * - manifest 模式：scope 由 manifest 固定、Chrome 管理 → null
+   * - 快取有記 scope → 直接回（不打網路）
+   * - 1.7.1 以前寫入的快取沒記 → 問 tokeninfo 一次並補記；失敗回 null（不因查詢失敗擋功能）
+   */
+  async grantedScope(): Promise<string | null> {
+    if ((await this.mode()) !== 'custom') return null;
+    const token = await this.getToken(false);
+    const cached = await this.#readEntry();
+    if (cached?.token === token && cached.scope !== undefined) return cached.scope;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), TOKEN_REQUEST_TIMEOUT_MS);
+    try {
+      // POST 表單而非 query string：token 不進任何網址／紀錄
+      const res = await fetch(TOKENINFO_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ access_token: token }).toString(),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return null;
+      const scope = ((await res.json()) as { scope?: unknown }).scope;
+      if (typeof scope !== 'string') return null;
+      if (cached?.token === token) {
+        await chrome.storage.session.set({ [TOKEN_CACHE_KEY]: { ...cached, scope } }).catch(() => {});
+      }
+      return scope;
+    } catch (e) {
+      log.warn('tokeninfo lookup failed; scope unknown', e);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * 重新授權（跳 Google 同意畫面），用來取得新增的 scope。
+   *
+   * 刻意繞過快取與 refresh token：getToken(true) 會先回快取或用舊 refresh token 續期，
+   * 拿到的仍是舊 scope。成功時新 token／新 refresh token 覆蓋舊的；
+   * 使用者取消或失敗時**什麼都不動**——既有的長效授權照常可用，上傳不受影響。
+   */
+  async reauthorize(): Promise<void> {
+    const mode = await this.mode();
+    if (mode === 'none') throw new AppError('DRIVE_NOT_CONFIGURED', 'no client id available');
+    if (mode === 'manifest') {
+      const old = await this.#manifest.getToken(false).catch(() => null);
+      if (old) await this.#manifest.invalidate(old);
+      await this.#manifest.getToken(true);
+      return;
+    }
+    const clientId = await loadSecret(DRIVE_CLIENT_ID_SECRET);
+    if (!clientId) throw new AppError('DRIVE_NOT_CONFIGURED', 'client id missing');
+    const clientSecret = await loadSecret(DRIVE_CLIENT_SECRET_SECRET);
+    if (clientSecret) await this.#codeFlow(clientId, clientSecret, true);
+    else await this.#implicitFlow(clientId, true);
   }
 
   /** 顯示用 email：custom 模式拿不到授權帳號，回 null（UI 顯示通用文案） */
@@ -169,7 +238,7 @@ export class DriveAuth {
     if (res.error || !res.access_token) {
       throw new AppError('DRIVE_AUTH_FAILED', `token refresh failed: ${res.error ?? 'no access_token'}`);
     }
-    await this.#cacheToken(res.access_token, res.expires_in ?? 3600);
+    await this.#cacheToken(res.access_token, res.expires_in ?? 3600, res.scope);
     log.info('access token refreshed silently');
     return res.access_token;
   }
@@ -218,7 +287,7 @@ export class DriveAuth {
       await saveSecret(DRIVE_REFRESH_TOKEN_SECRET, res.refresh_token);
       log.info('refresh token acquired and stored (encrypted)');
     }
-    await this.#cacheToken(res.access_token, res.expires_in ?? 3600);
+    await this.#cacheToken(res.access_token, res.expires_in ?? 3600, res.scope);
     log.info('code flow token acquired');
     return res.access_token;
   }
@@ -240,7 +309,7 @@ export class DriveAuth {
     if (!token) {
       throw new AppError('DRIVE_AUTH_FAILED', frag.get('error') ?? 'no access_token in redirect');
     }
-    await this.#cacheToken(token, expiresIn);
+    await this.#cacheToken(token, expiresIn, frag.get('scope') ?? undefined);
     log.info('implicit flow token acquired');
     return token;
   }
@@ -292,16 +361,22 @@ export class DriveAuth {
     }
   }
 
-  async #cacheToken(token: string, expiresIn: number): Promise<void> {
+  async #cacheToken(token: string, expiresIn: number, scope?: string): Promise<void> {
     const cached: CachedToken = { token, expiresAt: Date.now() + (expiresIn - EXPIRY_MARGIN_S) * 1000 };
+    if (scope) cached.scope = scope;
     await chrome.storage.session.set({ [TOKEN_CACHE_KEY]: cached }).catch(() => {});
   }
 
   async #readCache(): Promise<string | null> {
+    return (await this.#readEntry())?.token ?? null;
+  }
+
+  /** 未過期的快取項目；過期、不存在或 session storage 不可用都回 null */
+  async #readEntry(): Promise<CachedToken | null> {
     try {
       const res = await chrome.storage.session.get(TOKEN_CACHE_KEY);
       const cached = res[TOKEN_CACHE_KEY] as CachedToken | undefined;
-      if (cached?.token && cached.expiresAt > Date.now()) return cached.token;
+      if (cached?.token && cached.expiresAt > Date.now()) return cached;
     } catch {
       /* session storage 不可用：直接走 flow */
     }

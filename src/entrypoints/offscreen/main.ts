@@ -2,6 +2,7 @@
  * Offscreen document：錄製執行環境（薄殼，只做組裝與訊息接線）。
  * 重活（擷取/音訊/編碼/寫檔）都在這裡，popup 關掉錄製不中斷。
  */
+import { createLevelProbe, readLevel, type LevelProbe } from '@/core/audio/levelMeter';
 import { ChromeTabCaptureAdapter } from '@/core/capture/ChromeTabCapture';
 import { RecordingSession } from '@/core/session/RecordingSession';
 import { getRecordingFile } from '@/core/storage/opfsUtil';
@@ -19,8 +20,7 @@ let session: RecordingSession | null = null;
 // ---------- 分頁音量預覽（idle 時）：取樣 + 原樣回放，零寫檔零編碼 ----------
 let previewCtx: AudioContext | null = null;
 let previewStream: MediaStream | null = null;
-let previewAnalyser: AnalyserNode | null = null;
-let previewBuf: Uint8Array<ArrayBuffer> | null = null;
+let previewProbe: LevelProbe | null = null;
 
 async function startTabPreview(streamId: string): Promise<void> {
   stopTabPreview();
@@ -33,10 +33,8 @@ async function startTabPreview(streamId: string): Promise<void> {
   previewStream = stream;
   previewCtx = new AudioContext();
   const source = previewCtx.createMediaStreamSource(stream);
-  previewAnalyser = previewCtx.createAnalyser();
-  previewAnalyser.fftSize = 256;
-  previewBuf = new Uint8Array(previewAnalyser.fftSize);
-  source.connect(previewAnalyser);
+  previewProbe = createLevelProbe(previewCtx);
+  source.connect(previewProbe.analyser);
   source.connect(previewCtx.destination); // 回放：使用者持續聽到分頁聲音
   log.info('tab preview started');
 }
@@ -56,23 +54,12 @@ function stopTabPreview(): void {
     void previewCtx.close().catch(() => {});
   }
   previewCtx = null;
-  previewAnalyser = null;
-  previewBuf = null;
+  previewProbe = null;
 }
 
+/** 預覽只餵音量條：讀不到（context 關閉中）就當 0，沒有靜音偵測那種「分得開」的需求 */
 function tabPreviewLevel(): number {
-  if (!previewAnalyser || !previewBuf) return 0;
-  try {
-    previewAnalyser.getByteTimeDomainData(previewBuf);
-    let sum = 0;
-    for (let i = 0; i < previewBuf.length; i++) {
-      const v = ((previewBuf[i] ?? 128) - 128) / 128;
-      sum += v * v;
-    }
-    return Math.min(1, Math.sqrt(sum / previewBuf.length) * 2.5);
-  } catch {
-    return 0;
-  }
+  return readLevel(previewProbe) ?? 0;
 }
 
 function createSession(): RecordingSession {
@@ -157,7 +144,7 @@ chrome.runtime.onConnect.addListener((port) => {
   levelsPort = port;
   levelsTimer = setInterval(() => {
     // 沒有音源時完全不送：popup 停在設定頁／預覽尚未啟動時零訊息成本
-    const hasSource = session?.active || previewAnalyser != null;
+    const hasSource = session?.active || previewProbe != null;
     if (!hasSource) return;
     const levels: LevelsMessage = session?.active
       ? session.getLevels()

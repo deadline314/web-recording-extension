@@ -11,6 +11,7 @@
  * - dispose() 冪等，集中釋放
  */
 import { createLogger } from '@/shared/logger';
+import { createLevelProbe, readLevel, type LevelProbe } from './levelMeter';
 
 const log = createLogger('audio');
 
@@ -19,9 +20,8 @@ type SourceKey = 'tab' | 'mic';
 interface Channel {
   source: MediaStreamAudioSourceNode;
   gain: GainNode;
-  analyser: AnalyserNode;
-  /** 取樣 buffer 重複使用，不在 rAF/interval 中重新配置 */
-  buf: Uint8Array<ArrayBuffer>;
+  /** 音量取樣（analyser + 重複使用的 buffer），見 levelMeter */
+  probe: LevelProbe;
   /** 來源音軌。track 死掉後 analyser 只會讀到 0，靜音偵測必須看得出差別 */
   track: MediaStreamTrack;
   /**
@@ -95,7 +95,7 @@ export class AudioPipeline {
     try {
       ch.source.disconnect();
       ch.gain.disconnect();
-      ch.analyser.disconnect();
+      ch.probe.analyser.disconnect();
     } catch {
       /* 冪等 */
     }
@@ -158,19 +158,7 @@ export class AudioPipeline {
    * 讀取失敗當成靜音，就會在偵測本身壞掉時誤停錄影。
    */
   #levelOf(key: SourceKey): number | null {
-    const ch = this.#channels.get(key);
-    if (!ch) return null;
-    try {
-      ch.analyser.getByteTimeDomainData(ch.buf);
-      let sum = 0;
-      for (let i = 0; i < ch.buf.length; i++) {
-        const v = ((ch.buf[i] ?? 128) - 128) / 128;
-        sum += v * v;
-      }
-      return Math.min(1, Math.sqrt(sum / ch.buf.length) * 2.5);
-    } catch {
-      return null;
-    }
+    return readLevel(this.#channels.get(key)?.probe);
   }
 
   #makeChannel(stream: MediaStream, track: MediaStreamTrack, gainValue: number): Channel {
@@ -178,12 +166,11 @@ export class AudioPipeline {
     const gain = this.#ctx.createGain();
     const clamped = Math.max(0, Math.min(2, gainValue));
     gain.gain.value = clamped;
-    const analyser = this.#ctx.createAnalyser();
-    analyser.fftSize = 256; // 小 fft：低 CPU，音量條夠用
+    const probe = createLevelProbe(this.#ctx);
     source.connect(gain);
-    gain.connect(analyser);
-    analyser.connect(this.#mixDest);
-    return { source, gain, analyser, buf: new Uint8Array(analyser.fftSize), targetGain: clamped, track };
+    gain.connect(probe.analyser);
+    probe.analyser.connect(this.#mixDest);
+    return { source, gain, probe, targetGain: clamped, track };
   }
 
   /** 冪等釋放 */

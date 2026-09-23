@@ -12,7 +12,7 @@ Capyture is a browser extension that records browser tabs. It is designed to wor
 
 **Microphone and tab audio.** Audio is captured only while you record or while the popup shows a live level preview, and is processed entirely on your device.
 
-**Google Drive upload (optional, off by default).** If you enable Drive upload and connect your Google account, recordings are sent directly from your browser to Google's Drive API over HTTPS using the minimal drive.file scope, which only permits access to files the extension itself creates. Your OAuth Client ID is encrypted (AES-GCM) and stored only on your device. The developer never receives your files, tokens, or identity. Google's handling of your data is governed by Google's own privacy policy.
+**Google Drive upload (optional, off by default).** If you enable Drive upload and connect your Google account, recordings are sent directly from your browser to Google's Drive API over HTTPS. The extension requests the Google Drive scope (https://www.googleapis.com/auth/drive) so you can browse and choose any of your own folders, shortcuts or shared drives as the save location. It only lists folders, creates folders and uploads recordings in the folder you choose; it never reads, modifies or deletes your other files. Your OAuth Client ID is encrypted (AES-GCM) and stored only on your device. The developer never receives your files, tokens, or identity. Google's handling of your data is governed by Google's own privacy policy.
 
 **Permissions.** tabCapture (capture tab audio/video), offscreen (run the recording pipeline), downloads (save finished files), storage (settings and temporary recording data), tabs (use the tab title as the default file name), notifications (optional meeting reminders), identity (optional Drive sign-in).
 
@@ -30,7 +30,7 @@ Capyture 是一款分頁錄影瀏覽器擴充功能，設計上完全在你的�
 
 **麥克風與分頁音訊。** 僅在錄影或面板顯示即時音量預覽時擷取，全程在本機處理。
 
-**Google Drive 上傳（可選，預設關閉）。** 啟用並連結 Google 帳號後，錄影會由你的瀏覽器透過 HTTPS 直接傳送至 Google Drive API，使用最小權限 drive.file（僅能存取本擴充功能自己建立的檔案）。你的 OAuth Client ID 以 AES-GCM 加密後僅存於本機。開發者不會收到你的檔案、token 或身分資訊。
+**Google Drive 上傳（可選，預設關閉）。** 啟用並連結 Google 帳號後，錄影會由你的瀏覽器透過 HTTPS 直接傳送至 Google Drive API。擴充功能使用 Google Drive 權限（https://www.googleapis.com/auth/drive），讓你能瀏覽並選擇自己 Drive 中的任一資料夾、捷徑或共用雲端硬碟作為儲存位置；它只會列出資料夾、建立資料夾，並把錄影上傳到你選定的資料夾，不會讀取、修改或刪除你的其他檔案。你的 OAuth Client ID 以 AES-GCM 加密後僅存於本機。開發者不會收到你的檔案、token 或身分資訊。
 
 **權限用途。** tabCapture（擷取分頁影音）、offscreen（背景錄製管線）、downloads（存檔）、storage（設定與暫存）、tabs（以分頁標題作為預設檔名）、notifications（會議提醒）、identity（可選的 Drive 登入）。
 

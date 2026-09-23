@@ -44,8 +44,12 @@ export class RecordingEngine {
 
     this.#recorder.onerror = (ev) => {
       const err = (ev as unknown as { error?: DOMException }).error;
-      log.error('MediaRecorder error', err);
-      callbacks.onFatal(new AppError('RECORDER_ERROR', err?.message ?? 'unknown recorder error'));
+      // 帶上當下的容器／編碼格式：這個錯誤跟「裝置 × 格式」的組合高度相關，
+      // 而且很難重現——下次回報時沒有這行就無從查起。
+      log.error(`MediaRecorder error (mimeType=${opts.mimeType})`, err);
+      callbacks.onFatal(
+        new AppError('RECORDER_ERROR', `${err?.message ?? 'unknown recorder error'} (${opts.mimeType})`),
+      );
     };
 
     this.#recorder.onstop = () => {

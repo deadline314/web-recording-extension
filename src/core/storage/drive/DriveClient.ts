@@ -7,15 +7,43 @@
  * - 401 → invalidate token 重取一次
  * - 分段 PUT 走 session capability URL，不需重複帶 Authorization
  * - 記憶體：File.slice() 串流自磁碟，不會整檔載入
+ *
+ * 共用雲端硬碟：所有 files 呼叫都帶 supportsAllDrives=true。沒有這個參數，
+ * 目的資料夾在共用雲端硬碟裡時建立資料夾與上傳一律 404——即使使用者選得到它。
+ * 對我的雲端硬碟的呼叫沒有副作用（只擴大可存取範圍）。見 docs/design/drive-folder-browser.md。
  */
 import { AppError } from '@/shared/errors';
 import { createLogger } from '@/shared/logger';
-import { DriveAuth, resetDriveWebAuth } from '@/core/auth/DriveAuth';
+import { DriveAuth } from '@/core/auth/DriveAuth';
+import {
+  FOLDER_MIME,
+  MY_DRIVE_ROOT,
+  SHORTCUT_MIME,
+  driveErrorCode,
+  entriesFromFiles,
+  entryFromDrive,
+  entryFromFile,
+  entryFromShortcutTarget,
+  escapeQueryValue,
+  hasFullDriveScope,
+  type ApiDrive,
+  type ApiFile,
+  type DriveEntry,
+  type DriveEntryPage,
+} from './driveEntries';
 
 const log = createLogger('drive');
 
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+/** 讓 files 端點看得到共用雲端硬碟的項目（見檔頭說明） */
+const ALL_DRIVES = 'supportsAllDrives=true';
+/** 清單類查詢另外需要這個，結果才會包含共用雲端硬碟裡的項目 */
+const LIST_ALL_DRIVES = 'supportsAllDrives=true&includeItemsFromAllDrives=true';
+/** 瀏覽器清單要的欄位：一次拿齊，不為了權限或捷徑目標再逐筆補查 */
+const ENTRY_FIELDS = 'id,name,mimeType,driveId,trashed,capabilities/canAddChildren,shortcutDetails(targetId,targetMimeType)';
+/** 每層清單一頁的筆數 */
+const PAGE_SIZE = 100;
 /** 256KB 的倍數（resumable 規格要求） */
 const CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_RETRIES = 5;
@@ -46,11 +74,6 @@ export interface DriveUploadResult {
   webViewLink: string | null;
 }
 
-export interface DriveFolder {
-  id: string;
-  name: string;
-}
-
 export class DriveClient {
   #auth = new DriveAuth();
 
@@ -73,69 +96,158 @@ export class DriveClient {
     return res;
   }
 
-  /** 依路徑逐層 find-or-create 資料夾，回傳最深層 folderId */
+  /** 瀏覽器清單的 GET：成功回 JSON，失敗拋出分流過的 AppError（見 #errorFor） */
+  async #getJson<T>(url: string, what: string): Promise<T> {
+    const res = await this.#authedFetch(url);
+    if (!res.ok) throw await this.#errorFor(res, what);
+    return (await res.json()) as T;
+  }
+
+  /**
+   * Drive 錯誤回應 → AppError。分流規則在 driveErrorCode（純函式、selfcheck 有測）；
+   * 這裡只負責讀出 reason，並把原始狀態碼與 reason 留在訊息裡方便回報。
+   * 讀不到錯誤內容（非 JSON 錯誤頁）時退回只看狀態碼。
+   */
+  async #errorFor(res: Response, what: string): Promise<AppError> {
+    let reason = '';
+    try {
+      const body = (await res.json()) as { error?: { errors?: { reason?: string }[] } };
+      reason = body.error?.errors?.[0]?.reason ?? '';
+    } catch {
+      /* 非 JSON 錯誤頁 */
+    }
+    return new AppError(driveErrorCode(res.status, reason), `${what}: HTTP ${res.status}${reason ? ` (${reason})` : ''}`);
+  }
+
+  /**
+   * 瀏覽／建立資料夾前的權限檢查：token 沒有完整 drive scope 就拋 DRIVE_SCOPE_UPGRADE，
+   * popup 據此顯示「重新授權」，而不是一份少了大半資料夾的清單（原因見 hasFullDriveScope）。
+   * 上傳路徑**不**呼叫這個：舊 scope 上傳到自己建立的資料夾照常可用，不能因此擋錄影歸檔。
+   * 查不到 scope（null）一律放行。
+   */
+  async ensureBrowseScope(): Promise<void> {
+    const scope = await this.#auth.grantedScope();
+    if (scope !== null && !hasFullDriveScope(scope)) {
+      throw new AppError('DRIVE_SCOPE_UPGRADE', `granted scope lacks full drive access: ${scope}`);
+    }
+  }
+
+  /** 依路徑逐層 find-or-create 資料夾（從我的雲端硬碟根開始），回傳最深層 folderId */
   async ensureFolderPath(segments: string[]): Promise<string> {
-    let parent = 'root';
+    let parent = MY_DRIVE_ROOT;
     for (const seg of segments.map((s) => s.trim()).filter(Boolean)) {
-      parent = await this.#ensureFolder(seg, parent);
+      parent = (await this.#ensureFolder(seg, parent)).id!;
     }
     return parent;
   }
 
-  async #ensureFolder(name: string, parentId: string): Promise<string> {
-    const safe = name.replace(/\\/g, '').replace(/'/g, "\\'");
+  /**
+   * 在 parentId 底下 find-or-create 名為 name 的資料夾，回傳該資料夾的完整欄位。
+   * 同名已存在就沿用，避免使用者連按「建立」或補上傳時長出一排同名資料夾。
+   */
+  async #ensureFolder(name: string, parentId: string): Promise<ApiFile> {
+    // 先前只把反斜線刪掉、不是跳脫：名稱含反斜線時永遠找不到既有資料夾，每次都重建一個
     const q = encodeURIComponent(
-      `name='${safe}' and '${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`,
+      `name='${escapeQueryValue(name)}' and '${escapeQueryValue(parentId)}' in parents and mimeType='${FOLDER_MIME}' and trashed=false`,
     );
-    const found = await this.#authedFetch(`${API}/files?q=${q}&fields=files(id)&pageSize=1`);
+    const found = await this.#authedFetch(`${API}/files?q=${q}&fields=files(${ENTRY_FIELDS})&pageSize=1&${LIST_ALL_DRIVES}`);
     if (found.ok) {
-      const data = (await found.json()) as { files?: { id: string }[] };
-      const id = data.files?.[0]?.id;
-      if (id) return id;
+      const data = (await found.json()) as { files?: ApiFile[] };
+      const hit = data.files?.[0];
+      if (hit?.id) return hit;
     }
-    const created = await this.#authedFetch(`${API}/files?fields=id`, {
+    const created = await this.#authedFetch(`${API}/files?fields=${ENTRY_FIELDS}&${ALL_DRIVES}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        mimeType: 'application/vnd.google-apps.folder',
-        parents: [parentId],
-      }),
+      body: JSON.stringify({ name, mimeType: FOLDER_MIME, parents: [parentId] }),
     });
-    if (!created.ok) {
-      throw new AppError('DRIVE_UPLOAD_FAILED', `create folder "${name}": HTTP ${created.status}`);
-    }
-    return ((await created.json()) as { id: string }).id;
+    // 走與清單相同的錯誤分流。上傳路徑（ensureFolderPath）不受影響：background 攔的是任何
+    // 錯誤並排入補上傳，不看錯誤碼；瀏覽器的「建立」則需要正確的原因——一律報
+    // DRIVE_UPLOAD_FAILED 會顯示「上傳失敗，影片已存在本機」，建資料夾時那句是錯的。
+    if (!created.ok) throw await this.#errorFor(created, `create folder "${name}"`);
+    return (await created.json()) as ApiFile;
   }
 
-  /** 列出使用者「我的雲端硬碟」根目錄下的資料夾（依名稱排序）。
-   *  403（insufficientPermissions：舊 drive.file token）→ 丟 DRIVE_AUTH_FAILED，
-   *  UI 引導重新連結 Google 帳號以取得新 scope。 */
-  async listFolders(): Promise<DriveFolder[]> {
-    const q = encodeURIComponent(
-      `'root' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`,
-    );
-    const res = await this.#authedFetch(
-      `${API}/files?q=${q}&fields=files(id,name)&orderBy=name&pageSize=200`,
-    );
-    if (res.status === 403) {
-      // 舊 token 的 scope 不足（drive.file → drive 升級）：連 refresh token 一併清除
-      //（否則靜默續期會一直拿到舊 scope 的 token、永遠 403），下次「連結 Google
-      // 帳號」會重新跳同意畫面取得新 scope。上傳功能不受影響（舊 scope 已足夠）。
-      const token = await this.#auth.getToken(false).catch(() => null);
-      if (token) await this.#auth.invalidate(token).catch(() => {});
-      await resetDriveWebAuth().catch(() => {});
-      throw new AppError('DRIVE_AUTH_FAILED', 'insufficient scope — reconnect required');
+  /**
+   * 列出某個資料夾底下「可以當歸檔目的地」的項目：子資料夾＋指向資料夾的捷徑。
+   *
+   * @param driveId 父資料夾所在的共用雲端硬碟；我的雲端硬碟／與我共用傳 null。
+   *   共用雲端硬碟內必須用 corpora=drive 指定磁碟，否則 Drive 預設只查使用者語料，
+   *   會漏掉從未開啟過的子資料夾。
+   */
+  async listChildren(parentId: string, opts: { driveId?: string | null; pageToken?: string | null } = {}): Promise<DriveEntryPage> {
+    const q = `'${escapeQueryValue(parentId)}' in parents and trashed=false and (mimeType='${FOLDER_MIME}' or mimeType='${SHORTCUT_MIME}')`;
+    const params = new URLSearchParams({
+      q,
+      fields: `nextPageToken,files(${ENTRY_FIELDS})`,
+      orderBy: 'name_natural', // 「2」排在「10」前面，符合人的直覺
+      pageSize: String(PAGE_SIZE),
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+    });
+    if (opts.driveId) {
+      params.set('corpora', 'drive');
+      params.set('driveId', opts.driveId);
     }
-    if (!res.ok) throw new AppError('DRIVE_UPLOAD_FAILED', `list folders: HTTP ${res.status}`);
-    const data = (await res.json()) as { files?: DriveFolder[] };
-    return data.files ?? [];
+    if (opts.pageToken) params.set('pageToken', opts.pageToken);
+    const data = await this.#getJson<{ files?: ApiFile[]; nextPageToken?: string }>(`${API}/files?${params}`, 'list children');
+    return { entries: entriesFromFiles(data.files), nextPageToken: data.nextPageToken ?? null };
   }
 
-  /** 在「我的雲端硬碟」根目錄建立（或取得同名既有）資料夾 */
-  async createRootFolder(name: string): Promise<DriveFolder> {
-    const id = await this.#ensureFolder(name.trim(), 'root');
-    return { id, name: name.trim() };
+  /** 列出使用者可存取的共用雲端硬碟（瀏覽器的「共用雲端硬碟」清單層） */
+  async listSharedDrives(pageToken?: string | null): Promise<DriveEntryPage> {
+    const params = new URLSearchParams({
+      fields: 'nextPageToken,drives(id,name,capabilities/canAddChildren)',
+      pageSize: String(PAGE_SIZE),
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const data = await this.#getJson<{ drives?: ApiDrive[]; nextPageToken?: string }>(`${API}/drives?${params}`, 'list shared drives');
+    const entries: DriveEntry[] = [];
+    for (const d of data.drives ?? []) {
+      const e = entryFromDrive(d);
+      if (e) entries.push(e);
+    }
+    return { entries, nextPageToken: data.nextPageToken ?? null };
+  }
+
+  /** 列出「與我共用」的資料夾與資料夾捷徑（瀏覽器的「與我共用」清單層） */
+  async listSharedWithMe(pageToken?: string | null): Promise<DriveEntryPage> {
+    const params = new URLSearchParams({
+      q: `sharedWithMe and trashed=false and (mimeType='${FOLDER_MIME}' or mimeType='${SHORTCUT_MIME}')`,
+      fields: `nextPageToken,files(${ENTRY_FIELDS})`,
+      orderBy: 'name_natural',
+      pageSize: String(PAGE_SIZE),
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const data = await this.#getJson<{ files?: ApiFile[]; nextPageToken?: string }>(`${API}/files?${params}`, 'list shared with me');
+    return { entries: entriesFromFiles(data.files), nextPageToken: data.nextPageToken ?? null };
+  }
+
+  /**
+   * 捷徑 → 真正的資料夾。目標已刪除、不是資料夾、或看不到（404）時拋
+   * DRIVE_TARGET_UNAVAILABLE，UI 顯示明確原因而不是默默失敗。
+   */
+  async resolveShortcut(targetId: string): Promise<DriveEntry> {
+    const params = new URLSearchParams({ fields: ENTRY_FIELDS, supportsAllDrives: 'true' });
+    const file = await this.#getJson<ApiFile>(`${API}/files/${encodeURIComponent(targetId)}?${params}`, 'resolve shortcut');
+    const entry = entryFromShortcutTarget(file);
+    if (!entry) throw new AppError('DRIVE_TARGET_UNAVAILABLE', `shortcut target ${targetId} is not an available folder`);
+    return entry;
+  }
+
+  /**
+   * 在指定的父資料夾底下 find-or-create 資料夾（瀏覽器「建立」用）。
+   * parentId 省略＝我的雲端硬碟根，與舊版 createRootFolder 行為相同。
+   */
+  async createFolder(name: string, parentId: string = MY_DRIVE_ROOT): Promise<DriveEntry> {
+    const trimmed = name.trim();
+    if (!trimmed) throw new AppError('INVALID_STATE', 'folder name is empty');
+    const file = await this.#ensureFolder(trimmed, parentId);
+    const entry = entryFromFile({ ...file, mimeType: FOLDER_MIME });
+    if (!entry) throw new AppError('DRIVE_UPLOAD_FAILED', `create folder "${trimmed}": unexpected response`);
+    return entry;
   }
 
   /** 大檔 resumable 上傳（斷點續傳 + 指數退避） */
@@ -149,7 +261,7 @@ export class DriveClient {
     const { file, name, parentId, mimeType, onProgress } = opts;
 
     const init = await this.#authedFetch(
-      `${UPLOAD}/files?uploadType=resumable&fields=id,webViewLink`,
+      `${UPLOAD}/files?uploadType=resumable&fields=id,webViewLink&${ALL_DRIVES}`,
       {
         method: 'POST',
         headers: {
@@ -237,7 +349,7 @@ export class DriveClient {
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
       `${JSON.stringify({ name, parents: [parentId] })}\r\n` +
       `--${boundary}\r\nContent-Type: application/json\r\n\r\n${json}\r\n--${boundary}--`;
-    const res = await this.#authedFetch(`${UPLOAD}/files?uploadType=multipart&fields=id`, {
+    const res = await this.#authedFetch(`${UPLOAD}/files?uploadType=multipart&fields=id&${ALL_DRIVES}`, {
       method: 'POST',
       headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
       body,

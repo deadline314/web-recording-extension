@@ -5,7 +5,7 @@ Drive 相關功能**預設關閉**，且程式碼中不內建任何 client ID。
 ## 方式 A：使用者自備 Client ID（推薦，免改程式碼）
 
 1. [Google Cloud Console](https://console.cloud.google.com/) → 建立專案 → 啟用 **Google Drive API**
-2. OAuth 同意畫面設定（External、加入 drive.file scope、自己加入 Test users）
+2. OAuth 同意畫面設定（External、加入 `https://www.googleapis.com/auth/drive` scope、自己加入 Test users）
 3. 「憑證」→ 建立 OAuth 用戶端 ID → 類型選「**網頁應用程式**」
    - 已授權的重新導向 URI 填：`https://<你的擴充功能ID>.chromiumapp.org/`
      （擴充功能 ID 在 chrome://extensions 可見）
@@ -39,7 +39,7 @@ OAuth 規範中本屬公開識別碼，但若不希望任何 ID 進入版控與�
 3. 「OAuth 同意畫面」：
    - User Type 選 **External**（公司內部用可選 Internal，免審查）
    - 填 App 名稱、支援信箱
-   - Scopes 加入 `https://www.googleapis.com/auth/drive.file`
+   - Scopes 加入 `https://www.googleapis.com/auth/drive`
    - 測試階段把自己與同事加入 **Test users**（未驗證前限 100 人）
 4. 「憑證」→「建立憑證」→「OAuth 用戶端 ID」：
    - 應用程式類型選 **Chrome 擴充功能**
@@ -58,9 +58,10 @@ export const DRIVE_CLIENT_ID = '你的ID.apps.googleusercontent.com';
 
 ## 4. 公開發佈注意事項
 
-- **Scope 策略**：本專案只用 `drive.file`（僅能存取自己建立的檔案），屬 sensitive 而非 restricted scope——驗證流程較輕，不需要第三方安全稽核。請勿改用完整 `drive` scope，會大幅增加審查成本。
+- **Scope 策略**：自 1.5.0 起使用完整 `drive` scope（1.7.0 曾誤退回 `drive.file`，1.7.1 還原），讓「歸檔資料夾」能瀏覽並選用使用者自己的資料夾、子資料夾、捷徑與共用雲端硬碟。`drive` 屬 Google 的 restricted scope，對外發佈前需依 Google 當下規則完成驗證（可能包含第三方安全評估），請以 Google 官方文件為準。背景與被否決的替代方案見 `docs/design/drive-folder-browser.md`。
+- **1.7.0 期間連結的帳號**：refresh token 只帶 `drive.file`，續期不會自動升級。瀏覽資料夾時會顯示「重新授權 Google」，按一次即可；在那之前上傳照常運作。
 - **驗證**：對外發佈需通過 Google OAuth 驗證（品牌驗證＋scope 說明影片）。未驗證時可用，但使用者會看到「未經驗證」警告且上限 100 人。
-- **上傳位置**：因為 drive.file 的限制，檔案上傳到擴充功能自己建立的「我的雲端硬碟/<歸檔子資料夾>/<專案>」。要上傳到既有的公司共用資料夾需要完整 drive scope（不建議）或由使用者把該自動建立的資料夾移進共用雲端硬碟（移動後上傳會跟著進去）。
+- **上傳位置**：沒選歸檔資料夾時，檔案上傳到「我的雲端硬碟/<歸檔子資料夾>/<專案>」（自動建立）。在 設定 → 連線設定 → Google Drive → 歸檔資料夾 可以逐層選擇任一資料夾、捷徑（存進它指向的資料夾）、共用雲端硬碟或與我共用的資料夾；沒有寫入權限的資料夾會標示且不能選。
 
 ## 行為摘要
 
